@@ -1,0 +1,329 @@
+/**
+ * Browser transport: every iFood request is made with fetch() from inside a
+ * page of a real, visible Chrome that sits on https://www.ifood.com.br/.
+ *
+ * Why: iFood puts Cloudflare's bot check in front of its API, so requests
+ * straight from Node are refused. A normal Chrome passes that check by itself
+ * (no captcha solving, no disguise: plain Chrome with its own flags only), and
+ * requests made from its page go out exactly like the website's own requests.
+ *
+ *  - Plain Chrome: only the flags listed in LAUNCH_ARGS, nothing that hides
+ *    automation. If Cloudflare ever asks for a click, the human does it in the window.
+ *  - Its own persistent profile (default ~/.ifood-mcp/chrome-profile, 0700),
+ *    separate from the user's everyday browser.
+ *  - Controlled over a pipe (no debugging port on the network).
+ *  - Only iFood hosts, no redirects followed, timeout and size caps.
+ *
+ * Two modes:
+ *  - "launch" (default): opens its own Chrome with its own profile.
+ *  - "attach": connects to the user's own, already-open Chrome, through Chrome's
+ *    official opt-in (chrome://inspect/#remote-debugging). Chrome asks the user
+ *    "Allow remote debugging?" on every connection. The server works in one tab of
+ *    its own, only attaches to that tab (never the user's other tabs), and on
+ *    shutdown closes that tab and disconnects without closing the browser.
+ */
+
+import { mkdirSync, readFileSync } from "fs";
+import { homedir } from "os";
+import { join } from "path";
+
+import type { Browser, Page } from "puppeteer-core";
+
+export interface BrowserFetchRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  maxBytes: number;
+}
+
+export interface BrowserFetchResponse {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export class BrowserTransportError extends Error {
+  constructor(
+    message: string,
+    readonly code: "TIMEOUT" | "NETWORK" | "REDIRECT" | "TOO_LARGE" | "CHALLENGE" | "LAUNCH"
+  ) {
+    super(message);
+  }
+}
+
+const HOME_URL = "https://www.ifood.com.br/";
+const HOME_ORIGIN = "https://www.ifood.com.br";
+
+const LAUNCH_ARGS = ["--no-first-run", "--no-default-browser-check", "--window-size=1100,800"];
+
+/** Headers a page can't (or shouldn't) set on fetch(); the browser sends its own. */
+const DROP_HEADERS = new Set([
+  "user-agent",
+  "origin",
+  "referer",
+  "cookie",
+  "host",
+  "content-length",
+  "accept-encoding",
+  "connection",
+]);
+
+const CHALLENGE_RE = /Just a moment|Um momento|challenge-platform|cf-chl|Verifique se você é humano|Verify you are human/i;
+
+export function looksLikeChallenge(status: number, headers: Record<string, string>, body: string): boolean {
+  if (headers["cf-mitigated"] === "challenge") return true;
+  return (status === 403 || status === 503) && /text\/html/i.test(headers["content-type"] ?? "") && CHALLENGE_RE.test(body);
+}
+
+export function browserSafeHeaders(headers: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const key = k.toLowerCase();
+    if (v === undefined || v === null || DROP_HEADERS.has(key) || key.startsWith("sec-") || key.startsWith("proxy-")) continue;
+    out[key] = String(v);
+  }
+  return out;
+}
+
+export interface BrowserTransportOptions {
+  mode?: "launch" | "attach";
+  executablePath: string;
+  userDataDir: string;
+  /** attach mode: the user's Chrome data dir, where Chrome writes DevToolsActivePort. */
+  attachDir?: string;
+  /** How long to wait for Cloudflare's check to clear on its own. */
+  challengeTimeoutMs?: number;
+  headless?: boolean;
+}
+
+export class BrowserTransport {
+  private browser?: Browser;
+  private page?: Page;
+  private starting?: Promise<Page>;
+
+  constructor(private readonly opts: BrowserTransportOptions) {}
+
+  /** Opens Chrome on iFood (if needed) and waits for Cloudflare to let it in. */
+  async ready(): Promise<Page> {
+    if (this.page && !this.page.isClosed() && this.browser?.connected) {
+      if (!this.page.url().startsWith(HOME_ORIGIN)) await this.goHome(this.page);
+      else await this.waitUntilClear(this.page);
+      return this.page;
+    }
+    if (!this.starting) {
+      this.starting = (this.opts.mode === "attach" ? this.attach() : this.launch()).finally(() => {
+        this.starting = undefined;
+      });
+    }
+    return this.starting;
+  }
+
+  private async launch(): Promise<Page> {
+    mkdirSync(this.opts.userDataDir, { recursive: true, mode: 0o700 });
+    const { default: puppeteer } = await import("puppeteer-core");
+    let browser: Browser;
+    try {
+      browser = await puppeteer.launch({
+        executablePath: this.opts.executablePath,
+        userDataDir: this.opts.userDataDir,
+        headless: this.opts.headless ?? false,
+        pipe: true,
+        ignoreDefaultArgs: true, // plain Chrome: only LAUNCH_ARGS (+ the control pipe and profile dir)
+        args: LAUNCH_ARGS,
+        defaultViewport: null,
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+      });
+    } catch (e) {
+      throw new BrowserTransportError(
+        `Não consegui abrir o Chrome (${(e as Error).message.slice(0, 200)}). Confira IFOOD_BROWSER_PATH e se há tela (DISPLAY).`,
+        "LAUNCH"
+      );
+    }
+    browser.on("disconnected", () => {
+      if (this.browser === browser) {
+        this.browser = undefined;
+        this.page = undefined;
+      }
+    });
+    this.browser = browser;
+    const page = (await browser.pages())[0] ?? (await browser.newPage());
+    this.page = page;
+    await this.goHome(page);
+    return page;
+  }
+
+  private async attach(): Promise<Page> {
+    const dir = this.opts.attachDir ?? join(homedir(), ".config", "google-chrome");
+    let endpoint: string;
+    try {
+      const [port, path] = readFileSync(join(dir, "DevToolsActivePort"), "utf8").trim().split("\n");
+      if (!/^\d+$/.test(port) || !path?.startsWith("/devtools/browser/")) throw new Error("bad file");
+      endpoint = `ws://127.0.0.1:${port}${path}`;
+    } catch {
+      throw new BrowserTransportError(
+        "Seu Chrome não está aceitando conexão do assistente. No Chrome, abra chrome://inspect/#remote-debugging e ative a opção.",
+        "LAUNCH"
+      );
+    }
+    const { default: puppeteer } = await import("puppeteer-core");
+    let browser: Browser;
+    try {
+      // Chrome holds the connection until the user clicks "Allow" in its dialog.
+      browser = await Promise.race([
+        puppeteer.connect({
+          browserWSEndpoint: endpoint,
+          defaultViewport: null,
+          // Only ever attach to blank tabs (the one we open) and iFood tabs: never the user's other tabs.
+          targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank" || t.url().startsWith(HOME_ORIGIN),
+        }),
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error("ninguém clicou em Permitir a tempo")), this.opts.challengeTimeoutMs ?? 180_000)
+        ),
+      ]);
+    } catch (e) {
+      throw new BrowserTransportError(
+        `Não consegui conectar no seu Chrome (${(e as Error).message.slice(0, 160)}). Quando o Chrome perguntar "Permitir depuração remota?", clique em Permitir.`,
+        "LAUNCH"
+      );
+    }
+    browser.on("disconnected", () => {
+      if (this.browser === browser) {
+        this.browser = undefined;
+        this.page = undefined;
+      }
+    });
+    this.browser = browser;
+    const page = await browser.newPage();
+    this.page = page;
+    await this.goHome(page);
+    return page;
+  }
+
+  private async goHome(page: Page): Promise<void> {
+    await page.goto(HOME_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+    await this.waitUntilClear(page);
+  }
+
+  private async waitUntilClear(page: Page): Promise<void> {
+    const deadline = Date.now() + (this.opts.challengeTimeoutMs ?? 180_000);
+    while (Date.now() < deadline) {
+      const challenged = await page
+        .evaluate((src: string) => new RegExp(src, "i").test(document.title + " " + (document.body?.innerText ?? "").slice(0, 600)), CHALLENGE_RE.source)
+        .catch(() => true);
+      if (!challenged && page.url().startsWith(HOME_ORIGIN)) return;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    throw new BrowserTransportError(
+      "O iFood está pedindo a verificação \"Confirme que é humano\" (Cloudflare). Marque a caixa na janela do Chrome do iFood MCP, no PC, e peça de novo.",
+      "CHALLENGE"
+    );
+  }
+
+  async fetch(req: BrowserFetchRequest): Promise<BrowserFetchResponse> {
+    let res = await this.fetchOnce(await this.ready(), req);
+    if (looksLikeChallenge(res.status, res.headers, res.body)) {
+      // Clearance expired: let the page re-run the check, then retry once.
+      const page = await this.ready();
+      await this.goHome(page);
+      res = await this.fetchOnce(page, req);
+      if (looksLikeChallenge(res.status, res.headers, res.body)) {
+        throw new BrowserTransportError(
+          "O iFood está pedindo verificação de segurança (Cloudflare). Abra a janela do Chrome do iFood MCP e resolva.",
+          "CHALLENGE"
+        );
+      }
+    }
+    return res;
+  }
+
+  private async fetchOnce(page: Page, req: BrowserFetchRequest): Promise<BrowserFetchResponse> {
+    const out = await page.evaluate(
+      async (r: BrowserFetchRequest) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), r.timeoutMs);
+        try {
+          const resp = await fetch(r.url, {
+            method: r.method,
+            headers: r.headers,
+            body: r.body,
+            redirect: "manual",
+            cache: "no-store",
+            signal: ctrl.signal,
+          });
+          if (resp.type === "opaqueredirect") return { error: "REDIRECT" };
+          const text = await resp.text();
+          if (text.length > r.maxBytes) return { error: "TOO_LARGE" };
+          const headers: Record<string, string> = {};
+          resp.headers.forEach((v, k) => {
+            headers[k] = v;
+          });
+          return { status: resp.status, statusText: resp.statusText, headers, body: text };
+        } catch (e) {
+          return { error: (e as Error)?.name === "AbortError" ? "TIMEOUT" : "NETWORK", detail: String(e).slice(0, 200) };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      req
+    );
+    if ("error" in out) {
+      const code = out.error as BrowserTransportError["code"];
+      const msg =
+        code === "TIMEOUT"
+          ? `timeout of ${req.timeoutMs}ms exceeded`
+          : code === "REDIRECT"
+            ? "redirect refused (iFood responses are never followed elsewhere)"
+            : code === "TOO_LARGE"
+              ? "response too large"
+              : `network error: ${"detail" in out ? out.detail : ""}`;
+      throw new BrowserTransportError(msg, code);
+    }
+    return out as BrowserFetchResponse;
+  }
+
+  async close(): Promise<void> {
+    const b = this.browser;
+    const p = this.page;
+    this.browser = undefined;
+    this.page = undefined;
+    if (this.opts.mode === "attach") {
+      // The user's own browser: close only our tab and let go.
+      await p?.close().catch(() => {});
+      await b?.disconnect().catch(() => {});
+    } else {
+      await b?.close().catch(() => {});
+    }
+  }
+}
+
+/* ------------------------------ singleton ------------------------------- */
+
+let shared: BrowserTransport | undefined;
+
+export function browserTransportFromEnv(): BrowserTransport {
+  if (!shared) {
+    shared = new BrowserTransport({
+      mode: process.env.IFOOD_BROWSER_MODE === "attach" ? "attach" : "launch",
+      attachDir: process.env.IFOOD_BROWSER_ATTACH_DIR || undefined,
+      executablePath: process.env.IFOOD_BROWSER_PATH || "/usr/bin/google-chrome",
+      userDataDir: process.env.IFOOD_BROWSER_PROFILE || join(homedir(), ".ifood-mcp", "chrome-profile"),
+      headless: process.env.IFOOD_BROWSER_HEADLESS === "1",
+      challengeTimeoutMs: (Number(process.env.IFOOD_BROWSER_CHALLENGE_TIMEOUT_SEC) || 180) * 1000,
+    });
+  }
+  return shared;
+}
+
+/** Tests only: replace the shared transport with a fake. */
+export function setSharedBrowserTransport(t: Pick<BrowserTransport, "fetch" | "close"> | undefined): void {
+  shared = t as BrowserTransport | undefined;
+}
+
+export async function closeSharedBrowser(): Promise<void> {
+  await shared?.close();
+}

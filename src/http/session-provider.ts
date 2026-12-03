@@ -2,7 +2,7 @@
  * SessionTokenProvider — a TokenProvider backed by the per-user UserTokenStore.
  * When a tool calls the iFood API and the access token is stale, we
  * transparently refresh using the stored refresh token and write the new pair
- * back to the store (memory only — never to disk).
+ * back to the store (kept encrypted on disk only if http/persist.ts is enabled).
  */
 
 import type { TokenProvider } from "../index.js";

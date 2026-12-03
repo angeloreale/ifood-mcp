@@ -10,7 +10,9 @@
  */
 
 import "dotenv/config";
-import axios from "axios";
+import axios, { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse } from "axios";
+
+import { BrowserTransportError, browserSafeHeaders, browserTransportFromEnv } from "./browser-transport.js";
 
 const ALLOWED_IFOOD_HOSTS = new Set([
   "www.ifood.com.br",
@@ -55,12 +57,70 @@ export const REFRESH_URL = assertIfoodUrl(
   "IFOOD_REFRESH_URL"
 );
 
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * "browser": requests go through a real Chrome page (see browser-transport.ts),
+ * needed since iFood's Cloudflare refuses non-browser clients.
+ * "direct" (default): plain HTTPS from Node.
+ */
+export const IFOOD_TRANSPORT = process.env.IFOOD_TRANSPORT === "browser" ? "browser" : "direct";
+
+/** Axios adapter that hands each request to the browser transport. */
+export const browserAdapter: AxiosAdapter = async (config) => {
+  const url = axios.getUri(config);
+  const u = new URL(url);
+  if (u.protocol !== "https:" || !ALLOWED_IFOOD_HOSTS.has(u.hostname)) {
+    throw new AxiosError(`refused: ${u.hostname} is not an iFood host`, "ERR_BAD_REQUEST", config);
+  }
+  const body =
+    config.data === undefined || config.data === null
+      ? undefined
+      : typeof config.data === "string"
+        ? config.data
+        : JSON.stringify(config.data);
+  let res;
+  try {
+    res = await browserTransportFromEnv().fetch({
+      url,
+      method: (config.method ?? "get").toUpperCase(),
+      headers: browserSafeHeaders(AxiosHeaders.from(config.headers as never).toJSON()),
+      body,
+      timeoutMs: config.timeout || 20_000,
+      maxBytes: MAX_RESPONSE_BYTES,
+    });
+  } catch (e) {
+    if (e instanceof BrowserTransportError) {
+      throw new AxiosError(e.message, e.code === "TIMEOUT" ? "ECONNABORTED" : "ERR_NETWORK", config);
+    }
+    throw e;
+  }
+  const response: AxiosResponse = {
+    data: res.body,
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+    config,
+    request: undefined,
+  };
+  const validate = config.validateStatus ?? ((s: number) => s >= 200 && s < 300);
+  if (validate(res.status)) return response;
+  throw new AxiosError(
+    `Request failed with status code ${res.status}`,
+    res.status >= 500 ? "ERR_BAD_RESPONSE" : "ERR_BAD_REQUEST",
+    config,
+    undefined,
+    response
+  );
+};
+
 /** Axios instance for every request to iFood. */
 export const ifoodHttp = axios.create({
   timeout: 20_000,
   maxRedirects: 0,
-  maxContentLength: 8 * 1024 * 1024,
+  maxContentLength: MAX_RESPONSE_BYTES,
   maxBodyLength: 1024 * 1024,
+  ...(IFOOD_TRANSPORT === "browser" ? { adapter: browserAdapter } : {}),
 });
 
 /* ------------------------------ input checks ------------------------------ */

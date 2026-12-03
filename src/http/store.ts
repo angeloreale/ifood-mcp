@@ -1,6 +1,10 @@
 /**
  * In-memory stores for the OAuth 2.1 authorization server and downstream
  * iFood API session tokens. Single-process only.
+ *
+ * The long-lived ones (clients, MCP refresh tokens, iFood sessions) can be
+ * snapshotted and restored, and call `onChange` when they change, so
+ * http/persist.ts can keep an encrypted copy on disk across restarts.
  */
 
 import { randomBytes, randomUUID } from "crypto";
@@ -22,6 +26,15 @@ const MAX_CLIENTS = 500;
 
 export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   private clients = new Map<string, OAuthClientInformationFull>();
+  onChange?: () => void;
+
+  snapshot(): OAuthClientInformationFull[] {
+    return Array.from(this.clients.values());
+  }
+
+  restore(list: OAuthClientInformationFull[]): void {
+    for (const c of list.slice(-MAX_CLIENTS)) if (c?.client_id) this.clients.set(c.client_id, c);
+  }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
     return this.clients.get(clientId);
@@ -50,6 +63,7 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
       client_id_issued_at: Math.floor(Date.now() / 1000),
     };
     this.clients.set(full.client_id, full);
+    this.onChange?.();
     return full;
   }
 }
@@ -205,6 +219,16 @@ export type RefreshRecord = {
 
 export class RefreshTokenStore {
   private tokens = new Map<string, RefreshRecord>();
+  onChange?: () => void;
+
+  snapshot(): RefreshRecord[] {
+    return Array.from(this.tokens.values());
+  }
+
+  restore(list: RefreshRecord[]): void {
+    const t = nowSec();
+    for (const r of list) if (r?.refreshToken && r.expiresAt >= t) this.tokens.set(r.refreshToken, r);
+  }
 
   create(
     partial: Omit<RefreshRecord, "refreshToken" | "expiresAt">,
@@ -216,6 +240,7 @@ export class RefreshTokenStore {
       expiresAt: Math.floor(Date.now() / 1000) + ttlSec,
     };
     this.tokens.set(r.refreshToken, r);
+    this.onChange?.();
     return r;
   }
 
@@ -223,6 +248,7 @@ export class RefreshTokenStore {
     const r = this.tokens.get(token);
     if (!r) return undefined;
     this.tokens.delete(token); // single-use rotation
+    this.onChange?.();
     if (r.expiresAt < Math.floor(Date.now() / 1000)) return undefined;
     return r;
   }
@@ -235,11 +261,14 @@ export class RefreshTokenStore {
 
   revokeAllForUser(userSub: string): void {
     for (const [t, r] of this.tokens) if (r.userSub === userSub) this.tokens.delete(t);
+    this.onChange?.();
   }
 
   sweep(): void {
     const t = nowSec();
+    const before = this.tokens.size;
     for (const [k, r] of this.tokens) if (r.expiresAt < t) this.tokens.delete(k);
+    if (this.tokens.size !== before) this.onChange?.();
   }
 }
 
@@ -255,9 +284,19 @@ export type iFoodTokenPair = {
 
 export class UserTokenStore {
   private byId = new Map<string, iFoodTokenPair>();
+  onChange?: () => void;
+
+  snapshot(): [string, iFoodTokenPair][] {
+    return Array.from(this.byId.entries());
+  }
+
+  restore(list: [string, iFoodTokenPair][]): void {
+    for (const [sub, pair] of list) if (sub && pair?.accessToken) this.byId.set(sub, pair);
+  }
 
   set(userSub: string, pair: iFoodTokenPair): void {
     this.byId.set(userSub, pair);
+    this.onChange?.();
   }
 
   get(userSub: string): iFoodTokenPair | undefined {
@@ -269,7 +308,7 @@ export class UserTokenStore {
   }
 
   delete(userSub: string): void {
-    this.byId.delete(userSub);
+    if (this.byId.delete(userSub)) this.onChange?.();
   }
 
   allIds(): string[] {

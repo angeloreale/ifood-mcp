@@ -1162,18 +1162,30 @@ export async function executeTool(
 }
 
 /** Ask iFood who owns a token. Used to verify pasted tokens before trusting them. */
-export async function fetchCustomerMe(
+/** Checks a token against iFood; tells a Cloudflare bot-challenge apart from a rejected token. */
+export async function checkCustomerMe(
   token: string,
   ids: { accountId: string; deviceId: string; sessionId: string }
-): Promise<boolean> {
+): Promise<{ ok: boolean; status?: number; cloudflare?: boolean }> {
   try {
     const res = await ifoodHttp.get(`${MAIN_URL}/v1/customers/me`, {
       headers: { ...getDefaultHeaders(ids), authorization: `Bearer ${token}` },
     });
-    return res.status === 200;
-  } catch {
-    return false;
+    return { ok: res.status === 200, status: res.status };
+  } catch (err) {
+    const r = (err as AxiosError).response;
+    const body = typeof r?.data === "string" ? r.data : "";
+    const cloudflare = /Just a moment|challenge-platform|cf-chl/i.test(body) || r?.headers?.["cf-mitigated"] === "challenge";
+    console.error(`[ifood-mcp] customers/me check failed: status=${r?.status ?? "network"}${cloudflare ? " (Cloudflare challenge)" : ""}`);
+    return { ok: false, status: r?.status, cloudflare };
   }
+}
+
+export async function fetchCustomerMe(
+  token: string,
+  ids: { accountId: string; deviceId: string; sessionId: string }
+): Promise<boolean> {
+  return (await checkCustomerMe(token, ids)).ok;
 }
 
 /* --------------------------------- stdio --------------------------------- */

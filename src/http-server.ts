@@ -50,6 +50,9 @@ import {
 } from "./http/security.js";
 import { guardFromEnv } from "./checkout/guard.js";
 import { createApprovalRouter } from "./checkout/approval-router.js";
+import { persistenceFromEnv } from "./http/persist.js";
+import { IFOOD_TRANSPORT } from "./security/net.js";
+import { browserTransportFromEnv, closeSharedBrowser } from "./security/browser-transport.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -177,6 +180,15 @@ app.all("/mcp", bearerGuard, rateLimits.mcp, async (req, res) => {
   await transport.handleRequest(req, res, req.body);
 });
 
+/* ------------------------ Saved login state --------------------------- */
+
+const persistence = persistenceFromEnv(provider);
+let restoredSessions = 0;
+if (persistence) {
+  restoredSessions = await persistence.load();
+  persistence.attach();
+}
+
 /* ----------------------- Background maintenance ---------------------- */
 
 startTokenRefreshLoop(provider.userTokens, 60_000);
@@ -195,7 +207,23 @@ app.listen(PORT, HOST, () => {
   console.log(`  Allowed iFood accounts: ${ALLOWED_ACCOUNT_IDS.size || "NONE — every login will be refused until you set ALLOWED_IFOOD_ACCOUNT_IDS"}`);
   console.log(`  OAuth redirects: ${describeRedirectPolicy()}`);
   console.log(`  Checkout: ${guard.enabled ? "enabled (human approval with PIN)" : "DISABLED (set CHECKOUT_APPROVAL_PIN)"}`);
+  console.log(
+    `  Login state:    ${persistence ? `saved encrypted (${restoredSessions} iFood session(s) restored)` : "memory only (set IFOOD_TOKEN_ENCRYPTION_KEY to keep logins across restarts)"}`
+  );
+  console.log(`  iFood transport: ${IFOOD_TRANSPORT === "browser" ? "Chrome page (Cloudflare-friendly)" : "direct HTTPS"}`);
+  if (IFOOD_TRANSPORT === "browser") {
+    // Open Chrome now so the first tool call doesn't pay the ~10s Cloudflare check.
+    browserTransportFromEnv()
+      .ready()
+      .then(() => console.log("  Chrome ready on www.ifood.com.br"))
+      .catch((e) => console.error(`  Chrome not ready yet: ${(e as Error).message}`));
+  }
 });
 
-process.on("SIGTERM", () => process.exit(0));
-process.on("SIGINT", () => process.exit(0));
+async function shutdown(): Promise<void> {
+  await persistence?.flush().catch(() => {});
+  await closeSharedBrowser().catch(() => {});
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());

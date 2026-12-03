@@ -31,7 +31,7 @@ import {
 } from "./ifood-auth.js";
 import { alertBox, escapeHtml, page } from "./ui.js";
 import { ALLOWED_ACCOUNT_IDS, isAccountAllowed, noStore, rateLimits } from "./security.js";
-import { fetchCustomerMe } from "../index.js";
+import { checkCustomerMe } from "../index.js";
 import { redactSecretString } from "../security/net.js";
 
 const MAX_OTP_SENDS_PER_FLOW = 3;
@@ -250,7 +250,18 @@ export function createLoginRouter(provider: iFoodOAuthProvider): Router {
       });
       res.redirect(302, `/login/verify?authFlow=${encodeURIComponent(authFlow)}`);
     } catch (err: unknown) {
-      backWithError(res, authFlow, `iFood: ${errMessage(err, "falha ao enviar código")}`);
+      const r = (err as { response?: { status?: number; data?: unknown } }).response;
+      if (r) {
+        const body = (typeof r.data === "string" ? r.data : JSON.stringify(r.data ?? "")).replace(/[\w.+-]+@[\w.-]+/g, "<email>").slice(0, 300);
+        console.error(`[login] OTP send refused by iFood: status=${r.status} body=${redactSecretString(body)}`);
+      }
+      backWithError(
+        res,
+        authFlow,
+        r?.status === 428
+          ? "O iFood exigiu uma verificação extra (captcha) para mandar o código, que só o site dele consegue fazer. Use \"já tenho os tokens (avançado)\" para entrar."
+          : `iFood: ${errMessage(err, "falha ao enviar código")}`
+      );
     }
   });
 
@@ -559,9 +570,16 @@ export function createLoginRouter(provider: iFoodOAuthProvider): Router {
       return;
     }
     // The JWT payload is unverified until iFood accepts the token — never trust `sub` before that.
-    const ok = await fetchCustomerMe(token, { accountId: sub, deviceId: flow.deviceId, sessionId: flow.sessionId });
-    if (!ok) {
-      backWithError(res, authFlow, "O iFood recusou este token.", "paste");
+    const check = await checkCustomerMe(token, { accountId: sub, deviceId: flow.deviceId, sessionId: flow.sessionId });
+    if (!check.ok) {
+      backWithError(
+        res,
+        authFlow,
+        check.cloudflare
+          ? "O anti-bot (Cloudflare) do iFood bloqueou o servidor antes de conferir o token. O token pode estar certo, mas o servidor não consegue falar com o iFood daqui."
+          : `O iFood recusou este token (HTTP ${check.status ?? "sem resposta"}). Confira se copiou o token inteiro e se ele não expirou.`,
+        "paste"
+      );
       return;
     }
 

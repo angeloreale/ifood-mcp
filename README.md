@@ -72,6 +72,30 @@ npm run dev
 
 > **Como descobrir o ID da sua conta:** deixe `ALLOWED_IFOOD_ACCOUNT_IDS` vazio e faça login uma vez. O login será recusado e a página mostra o ID da sua conta. Cole o ID no `.env`, reinicie e conecte de novo. Daí em diante, ninguém mais consegue logar no seu servidor.
 
+> **O login fica salvo.** Com `IFOOD_TOKEN_ENCRYPTION_KEY` no `.env`, as sessões ficam guardadas criptografadas (AES-256-GCM, arquivo 0600) em `~/.ifood-mcp/http-state.enc`. Assim, reiniciar o servidor ou o PC não pede login de novo. Sem a chave, tudo fica só em memória.
+
+#### O iFood bloqueia servidores (Cloudflare): use o seu Chrome
+
+Hoje o anti-bot do iFood (Cloudflare) recusa com **403 "Just a moment"** qualquer pedido que não venha de um navegador, mesmo com um token válido. Por isso o servidor pode mandar os pedidos **de dentro de uma aba do seu próprio Chrome**:
+
+```bash
+# no .env
+IFOOD_TRANSPORT=browser
+IFOOD_BROWSER_MODE=attach
+```
+
+1. No seu Chrome, abra `chrome://inspect/#remote-debugging` e ligue a depuração remota (opção oficial do Chrome).
+2. Inicie o servidor. O Chrome pergunta **"Permitir depuração remota?"**: clique em Permitir.
+3. Abre uma aba em www.ifood.com.br: é a aba do servidor. Deixe aberta.
+
+Como funciona e quais são os limites:
+- Nada é disfarçado e nenhum cookie é copiado para fora do navegador. Os pedidos são `fetch` feitos pela própria página do iFood, que já passou pela verificação no seu navegador.
+- O servidor só se liga à aba que ele abriu e a abas do iFood. As suas outras abas ficam de fora. Ao desligar, ele fecha a aba dele e se desconecta, sem fechar o seu Chrome.
+- **O Chrome precisa ficar aberto.** E a cada vez que o servidor reinicia, o Chrome pergunta "Permitir?" de novo. Para cortar o acesso, desligue a opção em `chrome://inspect/#remote-debugging`.
+- Você aceita o risco: automatizar a sua conta pode ir contra os termos de uso do iFood.
+- Também existe `IFOOD_BROWSER_MODE=launch`, que abre um Chrome separado com perfil próprio. Nos nossos testes, a Cloudflare fica em loop de verificação nesse modo, porque o navegador se declara automatizado.
+- Com este modo, o login por código também chega ao iFood, mas ele pode responder **428** (pede um captcha que só o site faz). Nesse caso, ligue `ENABLE_TOKEN_PASTE=1` e use **"já tenho os tokens (avançado)"** na página de login: cole o `authorization` (aba Rede do F12) e o cookie `aRefreshToken`. Com o refresh token, o servidor renova o acesso sozinho.
+
 Depois registre o servidor no seu cliente.
 
 ##### Claude Code
@@ -272,7 +296,8 @@ Depois de conectar, peça ao seu assistente:
 ```
 
 - **Transporte sem estado:** cada chamada a `/mcp` cria um `StreamableHTTPServerTransport` e um `McpServer` novos, ligados à sessão do usuário logado. Assim, vários usuários funcionam ao mesmo tempo sem sessão fixa.
-- **Tokens só em memória:** o par de JWTs do iFood de cada usuário é renovado automaticamente a cada 60s e nunca vai para o disco. Roda num único processo; para escalar horizontalmente, troque por Redis.
+- **Sessões salvas criptografadas:** o par de JWTs do iFood de cada usuário é renovado automaticamente a cada 60s. Com `IFOOD_TOKEN_ENCRYPTION_KEY`, os logins (clientes OAuth, refresh tokens e tokens do iFood) são gravados em `~/.ifood-mcp/http-state.enc` (AES-256-GCM, 0600); sem ela, ficam só em memória. Roda num único processo; para escalar horizontalmente, troque por Redis.
+- **Transporte pelo navegador** (`src/security/browser-transport.ts`): com `IFOOD_TRANSPORT=browser`, o cliente HTTP do iFood troca o envio direto por um `fetch` dentro de uma aba do Chrome em www.ifood.com.br. Continuam valendo a lista de hosts do iFood, o bloqueio de redirecionamentos e os limites de tempo e tamanho.
 - **Trava de compra** (`src/checkout/`): o servidor registra cada resposta de carrinho do iFood, confere itens e totais, e exige aprovação humana com PIN antes de `ifood_checkout` enviar qualquer coisa.
 - **OAuth 2.1 + PKCE S256**, JWTs HS256 presos à audiência, e refresh tokens opacos com rotação.
 - **Fluxo OTP do iFood em 5 etapas**, em `src/http/ifood-auth.ts`: `/authorization-codes` → `/access-tokens` → `/challenges` → `/authentications`.
