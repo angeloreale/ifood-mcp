@@ -5,65 +5,73 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-blue.svg)](https://www.typescriptlang.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%2BOAuth-purple.svg)](https://modelcontextprotocol.io/)
 
-Unofficial [Model Context Protocol](https://modelcontextprotocol.io/) server for [iFood](https://www.ifood.com.br) — Brazil's largest food delivery platform. Browse restaurants, search food, manage your cart and place orders through any AI assistant that speaks MCP.
+Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) **não oficial** para o [iFood](https://www.ifood.com.br). Com ele, qualquer assistente de IA compatível com MCP pode buscar restaurantes e comida, montar o carrinho e preparar pedidos. **Nenhuma compra é feita sem a sua aprovação com PIN.**
 
-> Not affiliated with iFood. Wraps the public consumer web API for personal use.
+> Sem vínculo com o iFood. Usa a API web pública do app de consumidor, para uso pessoal.
 
-## What This MCP Server Does
+## O que este servidor faz
 
-This MCP server gives AI assistants (Claude Code, Claude Desktop, Cursor, Codex, etc.) access to your iFood account. It exposes 25 tools that let an AI:
+Este servidor dá aos assistentes de IA (Claude Code, Claude Desktop, Cursor, Codex etc.) acesso à sua conta do iFood. São 28 ferramentas, que permitem à IA:
 
-- 🔍 Search restaurants and food items near you
-- 🍔 Browse merchants, full catalogs, item details and customer reviews
-- 🛒 Build a cart with items, delivery method and payment
-- 💳 List your saved payment methods and addresses
-- 📦 List past orders, get order details, and reorder
-- 🎁 Check loyalty cards, wallet benefits and coupons
-- 📍 Explore the home feed, categories and curated browse pages
+- 🔍 Buscar restaurantes e itens perto de você
+- 🍔 Ver lojas, cardápios completos, detalhes de itens e avaliações
+- 🛒 Montar o carrinho com itens, forma de entrega e pagamento
+- 💳 Listar suas formas de pagamento e endereços salvos
+- 📦 Listar pedidos anteriores, acompanhar pedidos em andamento, ver detalhes e pedir de novo
+- ✅ Preparar uma compra que **só você aprova**, com PIN numa página de aprovação. A IA nunca paga sozinha.
+- 🎁 Ver cartões de fidelidade, benefícios da carteira e cupons
+- 📍 Explorar a home, as categorias e as páginas de navegação
 
-## Two Authentication Modes
+## Dois modos de autenticação
 
-| Mode | Transport | Login | Best for |
+| Modo | Transporte | Login | Ideal para |
 | --- | --- | --- | --- |
-| **HTTP + OAuth 2.1** | Streamable HTTP | Real iFood OTP (e‑mail / SMS / WhatsApp) on a hosted login page | Multi‑user deploys, remote MCP, sharing with friends |
-| **stdio** | Standard input / output | Tokens pasted from browser DevTools into a `.env` file | Local single‑user setup, fastest to wire up |
+| **HTTP + OAuth 2.1** | Streamable HTTP | Código OTP real do iFood (e‑mail / SMS / WhatsApp) numa página de login | Servidor remoto, vários clientes |
+| **stdio** | Entrada / saída padrão | Tokens copiados do DevTools do navegador para um `.env` | Uso local, um usuário, mais rápido de configurar |
 
-You can run either mode independently; the same tool definitions back both.
+Os dois modos funcionam de forma independente e usam as mesmas ferramentas.
 
-## Prerequisites
+## Pré-requisitos
 
 - [Node.js](https://nodejs.org/en/download) **≥ 20**
-- An active iFood account (any region in Brazil)
-- For HTTP+OAuth mode: nothing else — the login UI handles everything
-- For stdio mode: a recent JWT extracted from browser DevTools (see below)
+- Uma conta ativa no iFood
+- Modo HTTP+OAuth: nada além disso, a página de login cuida de tudo
+- Modo stdio: um JWT recente tirado do DevTools do navegador (veja abaixo)
 
-Check your install with `node -v` and `npm -v`.
+Confira a instalação com `node -v` e `npm -v`.
 
-## Installation
+## Instalação
 
-### 1. Clone and build
+### 1. Clonar e compilar
 
 ```bash
-git clone https://github.com/AriOliv/ifood-mcp.git
+git clone https://github.com/klvnblst/ifood-mcp.git
 cd ifood-mcp
 npm install
 npm run build
+git config core.hooksPath .githooks   # ativa a trava que impede commit de .env e tokens
 ```
 
-### 2. Pick a mode
+### 2. Escolha um modo
 
-#### Option A — HTTP + OAuth 2.1 (recommended)
+#### Opção A: HTTP + OAuth 2.1 (recomendado)
 
 ```bash
-# Generate a JWT signing secret (≥32 chars)
-echo "MCP_JWT_SECRET=$(openssl rand -hex 32)" >> .env
-echo "PORT=3001" >> .env
+cp .env.example .env && chmod 600 .env
+# Gera a chave de assinatura dos JWTs (≥32 caracteres)
+sed -i "s/^MCP_JWT_SECRET=.*/MCP_JWT_SECRET=$(openssl rand -hex 32)/" .env
+# Depois edite o .env:
+#   PORT=3001 e PUBLIC_URL=http://localhost:3001
+#   ALLOWED_IFOOD_ACCOUNT_IDS=<id da sua conta iFood>   (veja abaixo)
+#   CHECKOUT_APPROVAL_PIN=<um PIN que só você sabe>      (habilita compras aprovadas)
 
-# Run with auto-reload
+# Roda com recarga automática
 npm run dev
 ```
 
-Then register the server with your client.
+> **Como descobrir o ID da sua conta:** deixe `ALLOWED_IFOOD_ACCOUNT_IDS` vazio e faça login uma vez. O login será recusado e a página mostra o ID da sua conta. Cole o ID no `.env`, reinicie e conecte de novo. Daí em diante, ninguém mais consegue logar no seu servidor.
+
+Depois registre o servidor no seu cliente.
 
 ##### Claude Code
 
@@ -71,11 +79,11 @@ Then register the server with your client.
 claude mcp add --transport http ifood http://localhost:3001/mcp
 ```
 
-Run `/mcp` inside Claude Code → click `ifood` → it'll open the browser at the OTP login page. Authenticate with your iFood e‑mail and the 6‑digit code that arrives via WhatsApp/SMS/Email.
+Rode `/mcp` dentro do Claude Code e clique em `ifood`. O navegador abre a página de login. Entre com o seu e‑mail do iFood e o código de 6 dígitos que chega por WhatsApp, SMS ou e‑mail.
 
 ##### Cursor
 
-Add to `~/.cursor/mcp.json`:
+Adicione ao `~/.cursor/mcp.json`:
 
 ```json
 {
@@ -88,7 +96,7 @@ Add to `~/.cursor/mcp.json`:
 }
 ```
 
-Cursor will trigger the OAuth flow on first use.
+O Cursor inicia o login OAuth no primeiro uso.
 
 ##### Codex
 
@@ -96,32 +104,34 @@ Cursor will trigger the OAuth flow on first use.
 codex mcp add --transport http ifood http://localhost:3001/mcp
 ```
 
-#### Option B — stdio (single user)
+#### Opção B: stdio (um usuário)
 
-Extract your iFood credentials from browser DevTools:
+Pegue suas credenciais do iFood no DevTools do navegador:
 
-1. Open [iFood](https://www.ifood.com.br) and sign in
-2. DevTools → Network tab → reload, do any action (e.g. open a restaurant)
-3. Click any `site-api` request
-4. Copy the `authorization` header value (drop the `Bearer ` prefix)
-5. From the cookies tab, copy `aRefreshToken`, `aDeviceId`, `aSessionId` and `aAccountId`
-6. Drop them into a `.env`:
+1. Abra o [iFood](https://www.ifood.com.br) e entre na sua conta
+2. Abra o DevTools, vá na aba Network, recarregue a página e faça qualquer ação (por exemplo, abrir um restaurante)
+3. Clique em qualquer requisição `site-api`
+4. Copie o valor do cabeçalho `authorization`, sem o prefixo `Bearer `
+5. Na aba de cookies, copie `aRefreshToken`, `aDeviceId`, `aSessionId` e `aAccountId`
+6. Coloque tudo num `.env`:
 
 ```bash
-cp .env.example .env
-# fill in IFOOD_ACCESS_TOKEN, IFOOD_ACCOUNT_ID, IFOOD_DEVICE_ID, IFOOD_SESSION_ID
+cp .env.example .env && chmod 600 .env
+# preencha IFOOD_ACCESS_TOKEN, IFOOD_REFRESH_TOKEN, IFOOD_ACCOUNT_ID, IFOOD_DEVICE_ID, IFOOD_SESSION_ID
+# opcional: IFOOD_TOKEN_ENCRYPTION_KEY=$(openssl rand -hex 32) para guardar os tokens renovados (criptografados) entre reinícios
+# opcional: CHECKOUT_APPROVAL_PIN para habilitar compras. A aprovação fica em http://127.0.0.1:3939/checkout/approve/<id>
 ```
 
 ##### Claude Desktop
 
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
+Edite `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) ou `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
 
 ```json
 {
   "mcpServers": {
     "ifood": {
       "command": "node",
-      "args": ["/absolute/path/to/ifood-mcp/build/index.js"],
+      "args": ["/caminho/absoluto/para/ifood-mcp/build/index.js"],
       "env": {
         "IFOOD_ACCESS_TOKEN": "eyJraWQi...",
         "IFOOD_ACCOUNT_ID": "fa0ac7f3-...",
@@ -141,63 +151,82 @@ claude mcp add --transport stdio ifood \
   --env IFOOD_ACCOUNT_ID=fa0ac7f3-... \
   --env IFOOD_DEVICE_ID=1141f82b-... \
   --env IFOOD_SESSION_ID=97fe984b-... \
-  -- node /absolute/path/to/ifood-mcp/build/index.js
+  -- node /caminho/absoluto/para/ifood-mcp/build/index.js
 ```
 
-## Available Tools
+## Ferramentas disponíveis
 
-### 👤 Customer
-| Tool | Description |
+### 👤 Cliente
+| Ferramenta | Descrição |
 | --- | --- |
-| `ifood_customer_me` | Authenticated customer profile |
-| `ifood_addresses` | Saved delivery addresses |
-| `ifood_contact_methods` | Verified e‑mails and phones |
-| `ifood_external_identities` | Linked identity providers (Google, Apple, OTP) |
+| `ifood_customer_me` | Perfil do cliente logado |
+| `ifood_addresses` | Endereços de entrega salvos |
+| `ifood_contact_methods` | E‑mails e telefones verificados |
+| `ifood_external_identities` | Contas vinculadas (Google, Apple, OTP) |
 
-### 📦 Orders
-| Tool | Description |
+### 📦 Pedidos
+| Ferramenta | Descrição |
 | --- | --- |
-| `ifood_orders_list` | Past orders, paginated |
-| `ifood_order_detail` | Full details of a single order |
-| `ifood_reorder` | Pre-fill cart with items from a previous order |
+| `ifood_orders_list` | Pedidos anteriores, paginados |
+| `ifood_active_orders` | Pedidos em andamento, para acompanhar a entrega |
+| `ifood_order_detail` | Detalhes completos de um pedido |
+| `ifood_reorder` | Preenche o carrinho com os itens de um pedido anterior |
 
-### 🔍 Discovery
-| Tool | Description |
+### 🔍 Busca
+| Ferramenta | Descrição |
 | --- | --- |
-| `ifood_search` | Search restaurants and items by term + location |
-| `ifood_filter_options` | Available search filters (categories, dietary, price) |
-| `ifood_home` | Localized home feed |
-| `ifood_browse_page` | Curated browse pages linked from the home feed |
-| `ifood_categories` | Top-level categories (restaurants, groceries, drugstore, …) |
+| `ifood_search` | Busca restaurantes e itens por termo e localização |
+| `ifood_filter_options` | Filtros de busca disponíveis (categorias, dieta, preço) |
+| `ifood_home` | Home da sua região |
+| `ifood_browse_page` | Páginas de navegação que aparecem na home |
+| `ifood_categories` | Categorias principais (restaurantes, mercado, farmácia…) |
 
-### 🍔 Merchants
-| Tool | Description |
+### 🍔 Lojas
+| Ferramenta | Descrição |
 | --- | --- |
-| `ifood_merchant_info` | Delivery fees, methods, hours, rating, address |
-| `ifood_merchant_catalog` | Full menu with items, prices, add-ons |
-| `ifood_item_detail` | Single item details (price, description, options) |
-| `ifood_customer_merchant_items` | Customer's previously‑ordered items at a merchant |
-| `ifood_reviews` | Customer reviews/ratings, paginated |
-| `ifood_merchant_payment_methods` | Payment methods accepted by a specific merchant |
+| `ifood_merchant_info` | Taxa e formas de entrega, horários, nota, endereço |
+| `ifood_merchant_catalog` | Cardápio completo, com itens, preços e adicionais |
+| `ifood_item_detail` | Detalhes de um item (preço, descrição, opções) |
+| `ifood_customer_merchant_items` | Itens que você já pediu numa loja |
+| `ifood_reviews` | Avaliações da loja, paginadas |
+| `ifood_merchant_payment_methods` | Formas de pagamento aceitas por uma loja |
 
-### 🎁 Loyalty & Wallet
-| Tool | Description |
+### 🎁 Fidelidade e carteira
+| Ferramenta | Descrição |
 | --- | --- |
-| `ifood_loyalty_cards` | iFood Club, stamps, etc. |
-| `ifood_benefits` | Wallet benefits, coupons and promotions near a location |
-| `ifood_payment_methods` | Customer's saved payment methods |
+| `ifood_loyalty_cards` | Clube iFood, cartões de selos etc. |
+| `ifood_benefits` | Benefícios da carteira, cupons e promoções na sua região |
+| `ifood_payment_methods` | Formas de pagamento salvas |
 
-### 🛒 Cart & Checkout
-| Tool | Description |
+### 🛒 Carrinho e compra
+| Ferramenta | Descrição |
 | --- | --- |
-| `ifood_cart_create` | Create a new cart with items for a merchant |
+| `ifood_cart_create` | Cria um carrinho com itens de uma loja |
 | `ifood_cart_set_delivery_method` | DEFAULT / PRIORITY / TAKEOUT |
-| `ifood_cart_set_payment_method` | Apply payment method UUIDs to the cart |
-| `ifood_checkout` | Place the order (final step) |
+| `ifood_cart_set_payment_method` | Aplica formas de pagamento (UUIDs) ao carrinho |
+| `ifood_checkout_request_approval` | Confere os itens e o total exato, congela a compra e devolve um link de aprovação para você |
+| `ifood_checkout_status` | Diz se você já aprovou |
+| `ifood_checkout` | Finaliza o pedido **aprovado**. Recebe só o `approvalId` e só funciona uma vez. |
 
-## Example Prompts
+### ✅ Como funciona uma compra
 
-Once connected, ask your AI assistant:
+```
+bot: ifood_cart_create → set_delivery_method → set_payment_method
+bot: ifood_checkout_request_approval { cartId, expectedItems, expectedTotal, checkoutPayload }
+       o servidor confere: itens pedidos == itens no carrinho que o iFood devolveu,
+                           total do carrinho == valor do pagamento == expectedTotal, ≤ CHECKOUT_MAX_TOTAL_BRL
+       → approvalUrl
+bot → você: "Pedido pronto: 2× Whopper, 1× Coca, R$ 62,90. Aprove aqui: <approvalUrl>"
+você: abre o link, confere o resumo gerado pelo servidor e digita seu PIN
+bot: ifood_checkout_status → "approved" → ifood_checkout { approvalId }
+bot: ifood_active_orders / ifood_order_detail para acompanhar a entrega
+```
+
+O bot nunca vê o PIN e não consegue alterar o que você aprovou, porque o servidor envia a compra congelada. Ele também não consegue reaproveitar uma aprovação, e qualquer mudança no carrinho depois do pedido de aprovação a cancela. Uma aprovação pendente expira em 15 min, e uma aprovação já dada expira em 10 min. Sem `CHECKOUT_APPROVAL_PIN`, a compra fica desativada.
+
+## Exemplos de pedidos
+
+Depois de conectar, peça ao seu assistente:
 
 ```
 "encontre opções de açaí perto de -23.59182, -46.648688"
@@ -206,78 +235,134 @@ Once connected, ask your AI assistant:
 
 "liste meus 5 últimos pedidos e me mostre o status de cada um"
 
-"crie um carrinho no Burger King com 2 Whoppers e finalize com Pix"
+"crie um carrinho no Burger King com 2 Whoppers, pague com Pix e me mande o link de aprovação"
 
-"me mostre as avaliações do restaurante <id> nas últimas 30 reviews"
+"como está meu pedido em andamento?"
+
+"me mostre as últimas 30 avaliações do restaurante <id>"
 
 "existe algum cupom ativo na minha carteira pra delivery agora?"
 ```
 
 > [!TIP]
-> If a tool needs `latitude`/`longitude` and you don't know yours, ask the AI to call `ifood_addresses` first — your saved addresses include coordinates.
+> Se uma ferramenta pedir `latitude`/`longitude` e você não souber as suas, peça à IA para chamar `ifood_addresses` antes. Seus endereços salvos já vêm com as coordenadas.
 
-## Architecture
+## Arquitetura
 
 ```
 ┌──────────────────┐    OAuth 2.1     ┌─────────────────────┐    Bearer JWT     ┌─────────────────┐
-│  AI assistant    │◄────────────────►│   ifood-mcp server  │◄─────────────────►│  iFood API      │
-│  (Claude/Cursor) │   /mcp endpoint  │   (Express + MCP)   │   site-api / wsl. │  (consumer web) │
+│  Assistente IA   │◄────────────────►│  servidor ifood-mcp │◄─────────────────►│  API do iFood   │
+│  (Claude/Cursor) │   endpoint /mcp  │   (Express + MCP)   │   site-api / wsl. │  (web consumer) │
 └──────────────────┘                  └─────────────────────┘                   └─────────────────┘
                                               │
                                               ▼
                                       ┌──────────────┐
-                                      │  /login      │  HTML — iFood OTP
-                                      │  (browser)   │  e‑mail / SMS / WhatsApp
+                                      │  /login      │  HTML: OTP do iFood
+                                      │  (navegador) │  e‑mail / SMS / WhatsApp
                                       └──────────────┘
 ```
 
-- **Stateless transport**: each `/mcp` call creates a fresh `StreamableHTTPServerTransport` + `McpServer` bound to the authenticated user's session — handles concurrent users without sticky sessions.
-- **In‑memory token stores**: per‑user iFood JWT pairs auto‑refreshed every 60s. Single‑process; for horizontal scaling move to Redis.
-- **OAuth 2.1 + PKCE S256**, audience‑bound HS256 JWTs, opaque rotating refresh tokens.
-- **5‑step iFood OTP flow** wrapped in `src/http/ifood-auth.ts`: `/authorization-codes` → `/access-tokens` → `/challenges` → `/authentications`.
+- **Transporte sem estado:** cada chamada a `/mcp` cria um `StreamableHTTPServerTransport` e um `McpServer` novos, ligados à sessão do usuário logado. Assim, vários usuários funcionam ao mesmo tempo sem sessão fixa.
+- **Tokens só em memória:** o par de JWTs do iFood de cada usuário é renovado automaticamente a cada 60s e nunca vai para o disco. Roda num único processo; para escalar horizontalmente, troque por Redis.
+- **Trava de compra** (`src/checkout/`): o servidor registra cada resposta de carrinho do iFood, confere itens e totais, e exige aprovação humana com PIN antes de `ifood_checkout` enviar qualquer coisa.
+- **OAuth 2.1 + PKCE S256**, JWTs HS256 presos à audiência, e refresh tokens opacos com rotação.
+- **Fluxo OTP do iFood em 5 etapas**, em `src/http/ifood-auth.ts`: `/authorization-codes` → `/access-tokens` → `/challenges` → `/authentications`.
 
-## Development
+## Desenvolvimento
 
 ```bash
-npm run dev          # http-server with auto-reload (tsx watch)
-npm run dev:stdio    # stdio with auto-reload
+npm run dev          # servidor HTTP com recarga automática (tsx watch)
+npm run dev:stdio    # stdio com recarga automática
 npm run build        # tsc → build/
 npm run typecheck    # tsc --noEmit
+npm test             # testes node:test (iFood simulado, sem rede)
 ```
 
-Project layout:
+Estrutura do projeto:
 
 ```
 src/
-  index.ts              tool definitions + executeTool dispatcher + stdio entry
-  http-server.ts        Express + OAuth + Streamable HTTP transport
+  index.ts              definição das ferramentas + executeTool + entrada stdio
+  http-server.ts        Express + OAuth + transporte Streamable HTTP
+  ifood-refresh.ts      validade e renovação do JWT do iFood
+  security/
+    net.ts              lista de hosts do iFood permitidos, axios endurecido, validação de IDs, ocultação de segredos
+    secure-file.ts      arquivo de tokens criptografado com AES-256-GCM (stdio)
+  checkout/
+    guard.ts            registro de carrinhos + regras de aprovação (itens, totais, PIN, uso único)
+    approval-router.ts  página HTML /checkout/approve/:id
+    approval-server.ts  página de aprovação local (127.0.0.1) para o modo stdio
   http/
-    store.ts            in-memory OAuth + iFood token stores
-    provider.ts         OAuthServerProvider implementation
-    session-provider.ts SessionTokenProvider + background refresh loop
-    login-router.ts     OTP login HTML pages
-    ifood-auth.ts       chained iFood OTP HTTP client
+    security.ts         cabeçalhos/CSP, rate limits, contas permitidas, regra de redirecionamento
+    ui.ts               HTML compartilhado (escape, layout)
+    store.ts            armazenamento em memória (OAuth e tokens do iFood)
+    provider.ts         implementação do OAuthServerProvider
+    session-provider.ts SessionTokenProvider + renovação em segundo plano
+    login-router.ts     páginas HTML do login OTP
+    ifood-auth.ts       cliente HTTP do OTP do iFood
+scripts/check-secrets.sh  bloqueia .env, tokens e capturas no git (hook + CI)
+test/                   testes da trava e das ferramentas
 ```
 
-## Security & Disclaimer
+## Segurança e aviso legal
 
-- 🔒 In HTTP mode, iFood tokens live only in memory — never written to disk. Process restart = re‑login.
-- 🚫 Don't commit `.env`, HAR files or any DevTools captures — they contain bearer tokens. The `.gitignore` blocks all common spots.
-- ⚠️ **Unofficial**. iFood does not publish a public API. This wraps the consumer website's endpoints, which can change without notice. Use at your own discretion and respect [iFood's Terms of Service](https://www.ifood.com.br/termos-e-politicas).
-- 🛡️ The login flow may eventually trip iFood's bot‑detection. If you see opaque errors during login, try the `/login/paste` fallback to provide tokens manually.
+**Quem pode usar o seu servidor**
+- 🔐 Só contas do iFood listadas em `ALLOWED_IFOOD_ACCOUNT_IDS` conseguem concluir o login. Vazio = ninguém.
+- 🔗 Clientes OAuth só podem registrar redirecionamentos para o próprio computador (loopback) ou para hosts `https://` em `ALLOWED_REDIRECT_HOSTS`. Assim ninguém consegue desviar uma autorização para o próprio site. A tela de consentimento mostra qual app está pedindo acesso e para onde o acesso vai.
+- 🧱 Rate limits:
+  - envio de código: 5 a cada 15 min por IP e 30 por hora no servidor todo;
+  - tentativas de código: 15 a cada 15 min por IP;
+  - por fluxo de login: 3 envios e 5 tentativas;
+  - PIN: 10 tentativas a cada 15 min por IP;
+  - MCP: 120 chamadas por minuto por usuário.
 
-## Contributing
+  Atrás de um proxy, configure `TRUST_PROXY`.
+- 🎫 Os access tokens são só HS256, presos à audiência, e param de funcionar quando a sessão do iFood acaba. Revogar o último refresh token de um cliente desloga o usuário.
+- 🧾 O login colando tokens fica desligado por padrão (para ligar, use `ENABLE_TOKEN_PASTE=1`). Os tokens colados são conferidos com o iFood antes de serem aceitos.
 
-Issues and PRs welcome. When opening an issue please include:
+**Seu dinheiro**
+- 💳 Compras exigem o seu PIN na página de aprovação (veja *Como funciona uma compra* acima). Você também pode definir um teto por pedido em `CHECKOUT_MAX_TOTAL_BRL`.
+- 🤖 Rode o servidor num lugar onde os seus bots **não consigam ler** o `.env` nem a memória do processo, como outro container ou outro usuário do sistema. Um bot com acesso de shell aos mesmos arquivos consegue ler o PIN e os tokens, e aí nenhuma página de aprovação te protege.
 
-- Output of `npm run typecheck`
-- Whether you're using stdio or HTTP+OAuth mode
-- Redacted request/response (no tokens) when reporting an API failure
+**Seus dados**
+- 🔒 Modo HTTP: os tokens do iFood ficam só em memória e nunca vão para o disco. Reiniciar o processo exige novo login.
+- 🔒 Modo stdio: os tokens renovados só são salvos se `IFOOD_TOKEN_ENCRYPTION_KEY` estiver definida. Eles ficam criptografados com AES‑256‑GCM em `~/.ifood-mcp/tokens.enc` (permissão 0600). Versões antigas gravavam `~/.ifood-tokens.json` em texto puro; se você tiver esse arquivo, apague. O servidor avisa na inicialização.
+- 🌐 As chamadas de saída só vão para hosts `https://*.ifood.com.br` de uma lista fixa. Redirecionamentos nunca são seguidos, e há limites de tempo e de tamanho. Os IDs usados nas URLs são validados, o que bloqueia injeção de caminho com `../`.
+- 🙈 Campos que parecem tokens (`access_token`, `refresh_token`, `secret_key`…) são ocultados das respostas e das mensagens de erro.
+- 🛡️ As páginas de login e aprovação usam:
+  - CSP rígida, com o script fixado por hash;
+  - `X-Frame-Options: DENY`;
+  - `no-store` e `no-referrer`;
+  - HSTS quando em https.
 
-## License
+  `PUBLIC_URL` precisa ser https, a menos que seja localhost.
+- 🚫 Nunca faça commit do `.env`, de arquivos HAR nem de capturas do DevTools, porque eles contêm tokens. Mantenha o `.env` com `chmod 600`. O hook `.githooks/pre-commit` e o CI bloqueiam esses arquivos.
 
-Released under the [MIT License](LICENSE).
+**Aviso legal**
+- ⚠️ **Não oficial.** O iFood não publica uma API pública. Este projeto usa os endpoints do site de consumidor, que podem mudar sem aviso. Use por sua conta e respeite os [Termos de Uso do iFood](https://www.ifood.com.br/termos-e-politicas).
+- 🧪 O formato das respostas de carrinho e de checkout não é documentado. A trava de compra **falha fechada**: se não encontrar um total verificável no carrinho do iFood ou no valor do pagamento, ela se recusa a criar a aprovação. Se isso acontecer com um carrinho real, abra uma issue com o formato do carrinho, sem dados pessoais.
+- 🛡️ Em algum momento, o login pode disparar a detecção de bots do iFood. Se aparecerem erros estranhos no login, ative `ENABLE_TOKEN_PASTE=1` e use a alternativa `/login/paste`.
 
----
+## Contribuindo
 
-Made by Ari and Claude a.k.a Claudão.
+Issues e PRs são bem-vindos. Ao abrir uma issue, inclua:
+
+- A saída de `npm run typecheck`
+- Se você usa o modo stdio ou HTTP+OAuth
+- A requisição e a resposta, sem tokens, quando reportar falha na API
+
+Se você usa uma IA para programar aqui, ela deve seguir o [AGENTS.md](AGENTS.md).
+
+## Créditos
+
+- **[Ari Oliveira](https://github.com/AriOliv/ifood-mcp)** escreveu o servidor original: as ferramentas do iFood, o login OTP e o modo HTTP + OAuth.
+- **[David Batista](https://github.com/davidmosiah/ifood-mcp)** escreveu outro MCP do iFood. Este fork aproveitou duas ideias dele: a ferramenta de pedidos em andamento e a ocultação de tokens nas respostas.
+- **[klvnblst](https://github.com/klvnblst)**, com o Claude, fez o reforço de segurança deste fork:
+  - aprovação de compra com PIN;
+  - tokens criptografados;
+  - lista de contas e de redirecionamentos permitidos;
+  - rate limits e cabeçalhos seguros.
+
+## Licença
+
+Distribuído sob a [Licença MIT](LICENSE).

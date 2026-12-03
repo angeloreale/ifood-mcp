@@ -16,7 +16,11 @@ import type {
   OAuthTokens,
   OAuthTokenRevocationRequest,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
-import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import {
+  InvalidGrantError,
+  InvalidTokenError,
+  TemporarilyUnavailableError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
 
 import {
   AuthCodeStore,
@@ -33,6 +37,8 @@ export type ProviderConfig = {
   jwtSecret: Uint8Array;
   accessTokenTtlSec?: number;
   refreshTokenTtlSec?: number;
+  /** Called when a user's last session is revoked (drop carts/approvals, etc.). */
+  onUserLogout?: (userSub: string) => void;
 };
 
 export class iFoodOAuthProvider implements OAuthServerProvider {
@@ -51,6 +57,9 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: Response
   ): Promise<void> {
+    if (this.pending.isFull()) {
+      throw new TemporarilyUnavailableError("too many login flows in progress; try again in a few minutes");
+    }
     const flow = this.pending.create({
       clientId: client.client_id,
       redirectUri: params.redirectUri,
@@ -135,7 +144,13 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
       const { payload } = await jwtVerify(token, this.cfg.jwtSecret, {
         issuer: this.cfg.issuerUrl.href,
         audience: this.cfg.resourceUrl.href,
+        algorithms: ["HS256"],
+        typ: "at+jwt",
       });
+      // Access tokens die with the iFood session (logout / revoke / restart).
+      if (typeof payload.sub !== "string" || !this.userTokens.has(payload.sub)) {
+        throw new Error("no active session");
+      }
       const scopes =
         typeof payload.scope === "string" ? payload.scope.split(" ").filter(Boolean) : [];
       return {
@@ -154,12 +169,29 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
   /* ------------------------------ revoke ---------------------------- */
 
   async revokeToken(
-    _client: OAuthClientInformationFull,
+    client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest
   ): Promise<void> {
-    if (request.token_type_hint === "refresh_token" || !request.token_type_hint) {
-      this.refreshTokens.take(request.token);
-    }
+    if (request.token_type_hint && request.token_type_hint !== "refresh_token") return;
+    const rec = this.refreshTokens.take(request.token);
+    if (!rec || rec.clientId !== client.client_id) return;
+    // Last session for this user gone → forget their iFood tokens too.
+    if (this.refreshTokens.countForUser(rec.userSub) === 0) this.logoutUser(rec.userSub);
+  }
+
+  /** Drop every credential we hold for a user. */
+  logoutUser(userSub: string): void {
+    this.refreshTokens.revokeAllForUser(userSub);
+    this.userTokens.delete(userSub);
+    this.cfg.onUserLogout?.(userSub);
+    console.log(`[audit] logout user=${userSub.slice(0, 8)}`);
+  }
+
+  /** Periodic cleanup of expired in-memory records. */
+  sweep(): void {
+    this.pending.sweep();
+    this.codes.sweep();
+    this.refreshTokens.sweep();
   }
 
   /* ---------------------------- internals --------------------------- */

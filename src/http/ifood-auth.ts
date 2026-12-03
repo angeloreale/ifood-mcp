@@ -13,8 +13,7 @@
  * later used on API calls.
  */
 
-import axios from "axios";
-import { MAIN_URL } from "../index.js";
+import { MAIN_URL, ifoodHttp as axios } from "../security/net.js";
 
 const TENANT_ID = "IFO";
 

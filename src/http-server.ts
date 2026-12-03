@@ -8,24 +8,19 @@
  * Endpoints:
  *   GET  /.well-known/oauth-authorization-server
  *   GET  /.well-known/oauth-protected-resource
- *   POST /register   (RFC 7591 DCR)
+ *   POST /register   (RFC 7591 DCR — redirect URIs restricted)
  *   GET  /authorize
  *   POST /token
  *   POST /revoke
- *   GET  /login      (HTML — paste iFood tokens from browser DevTools)
- *   POST /login/token
+ *   GET  /login      (HTML — iFood OTP login, allowlisted accounts only)
+ *   GET  /checkout/approve/:id  (HTML — human approval of a purchase)
  *   ALL  /mcp        (MCP Streamable HTTP, Bearer-protected)
  *   GET  /healthz
  *
- * Environment:
- *   PORT             default 3000
- *   PUBLIC_URL       https URL the client sees (e.g. https://mcp.myhost.com)
- *   MCP_JWT_SECRET   HS256 signing key (≥32 chars)
- *   IFOOD_REFRESH_URL  override refresh endpoint (default: MAIN_URL/v1/auth/token)
+ * Environment: see .env.example.
  */
 
-import dotenv from "dotenv";
-dotenv.config();
+import "dotenv/config";
 
 import express from "express";
 
@@ -45,8 +40,19 @@ import { toolDefinitions, executeTool } from "./index.js";
 import { iFoodOAuthProvider } from "./http/provider.js";
 import { createLoginRouter } from "./http/login-router.js";
 import { SessionTokenProvider, startTokenRefreshLoop } from "./http/session-provider.js";
+import {
+  ALLOWED_ACCOUNT_IDS,
+  checkPublicUrl,
+  describeRedirectPolicy,
+  rateLimits,
+  securityHeaders,
+  trustProxySetting,
+} from "./http/security.js";
+import { guardFromEnv } from "./checkout/guard.js";
+import { createApprovalRouter } from "./checkout/approval-router.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
+const HOST = process.env.HOST ?? "127.0.0.1";
 const PUBLIC_URL = (process.env.PUBLIC_URL ?? `http://localhost:${PORT}`).replace(/\/$/, "");
 const JWT_SECRET_STR = process.env.MCP_JWT_SECRET;
 
@@ -54,33 +60,39 @@ if (!JWT_SECRET_STR || JWT_SECRET_STR.length < 32) {
   console.error("MCP_JWT_SECRET is required and must be at least 32 characters. Aborting.");
   process.exit(1);
 }
+checkPublicUrl(PUBLIC_URL);
 const JWT_SECRET = new TextEncoder().encode(JWT_SECRET_STR);
 
 const issuerUrl = new URL(PUBLIC_URL);
 const resourceUrl = new URL("/mcp", PUBLIC_URL);
+
+const guard = guardFromEnv(PUBLIC_URL);
 
 const provider = new iFoodOAuthProvider({
   issuerUrl,
   resourceUrl,
   loginPath: "/login",
   jwtSecret: JWT_SECRET,
+  onUserLogout: (sub) => guard.forgetUser(sub),
 });
 
 const toolMap = new Map(toolDefinitions.map((t) => [t.name, t]));
 
 const app = express();
 
-app.use(express.json({ limit: "4mb" }));
-app.use(express.urlencoded({ extended: false }));
+app.disable("x-powered-by");
+const trustProxy = trustProxySetting();
+if (trustProxy !== undefined) app.set("trust proxy", trustProxy);
+
+app.use(securityHeaders({ https: issuerUrl.protocol === "https:" }));
+app.use(express.json({ limit: "1mb" }));
 
 app.use((req, _res, next) => {
-  const sessionId = req.header("mcp-session-id");
-  const hasAuth = !!req.header("authorization");
   const bodyMethod = (req.body as { method?: string } | undefined)?.method;
   console.log(
-    `[http] ${req.method} ${req.path}${bodyMethod ? ` rpc=${bodyMethod}` : ""}${
-      sessionId ? ` session=${sessionId.slice(0, 8)}` : ""
-    }${hasAuth ? " auth=yes" : " auth=no"}`
+    `[http] ${req.method} ${req.path}${typeof bodyMethod === "string" ? ` rpc=${bodyMethod.slice(0, 40)}` : ""}${
+      req.header("authorization") ? " auth=yes" : " auth=no"
+    }`
   );
   next();
 });
@@ -97,9 +109,10 @@ app.use(
 );
 
 app.use(createLoginRouter(provider));
+app.use(createApprovalRouter(guard));
 
 app.get("/healthz", (_req, res) => {
-  res.json({ ok: true, tools: toolDefinitions.length, publicUrl: PUBLIC_URL });
+  res.json({ ok: true });
 });
 
 /* ----------------------------- MCP endpoint -------------------------- */
@@ -115,7 +128,7 @@ function makeMcpServer(userSub: string): McpServer {
   const sessionProvider = new SessionTokenProvider(userSub, provider.userTokens);
 
   const mcp = new McpServer(
-    { name: "@aol/ifood-mcp", version: "1.0.0" },
+    { name: "@aol/ifood-mcp", version: "1.1.0" },
     { capabilities: { tools: {} } }
   );
 
@@ -141,13 +154,13 @@ function makeMcpServer(userSub: string): McpServer {
     }
     const args = (req.params.arguments as Record<string, unknown>) ?? {};
     console.log(`[mcp] tools/call name=${req.params.name}`);
-    return executeTool(def, args, sessionProvider);
+    return executeTool(def, args, sessionProvider, { userKey: userSub, guard });
   });
 
   return mcp;
 }
 
-app.all("/mcp", bearerGuard, async (req, res) => {
+app.all("/mcp", bearerGuard, rateLimits.mcp, async (req, res) => {
   const auth = req.auth;
   const userSub = auth?.extra?.userSub as string | undefined;
   if (!userSub) {
@@ -164,18 +177,24 @@ app.all("/mcp", bearerGuard, async (req, res) => {
   await transport.handleRequest(req, res, req.body);
 });
 
-/* ----------------------- Background refresh loop --------------------- */
+/* ----------------------- Background maintenance ---------------------- */
 
 startTokenRefreshLoop(provider.userTokens, 60_000);
+setInterval(() => {
+  provider.sweep();
+  guard.sweep();
+}, 5 * 60_000).unref();
 
 /* -------------------------------- Listen ----------------------------- */
 
-app.listen(PORT, () => {
-  console.log(`iFood MCP remote listening on :${PORT}`);
+app.listen(PORT, HOST, () => {
+  console.log(`iFood MCP remote listening on ${HOST}:${PORT}`);
   console.log(`  Public URL:     ${PUBLIC_URL}`);
   console.log(`  Resource (MCP): ${resourceUrl.href}`);
-  console.log(`  Authorization:  ${issuerUrl.href}`);
   console.log(`  Tools:          ${toolDefinitions.length}`);
+  console.log(`  Allowed iFood accounts: ${ALLOWED_ACCOUNT_IDS.size || "NONE — every login will be refused until you set ALLOWED_IFOOD_ACCOUNT_IDS"}`);
+  console.log(`  OAuth redirects: ${describeRedirectPolicy()}`);
+  console.log(`  Checkout: ${guard.enabled ? "enabled (human approval with PIN)" : "DISABLED (set CHECKOUT_APPROVAL_PIN)"}`);
 });
 
 process.on("SIGTERM", () => process.exit(0));

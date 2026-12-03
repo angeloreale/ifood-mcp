@@ -8,6 +8,15 @@ dist/
 !.env.example
 *.local
 ~/.ifood-tokens.json
+.ifood-tokens.json
+.ifood-mcp/
+*.enc
+*.pem
+*.key
+*.p12
+tokens*.json
+credentials*.json
+secrets*
 
 # HAR captures and request notes contain real bearer tokens / cookies
 *.har

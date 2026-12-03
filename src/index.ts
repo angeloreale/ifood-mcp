@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 
-import dotenv from "dotenv";
-dotenv.config();
+import "dotenv/config";
 
-import { readFileSync, writeFileSync } from "fs";
+import { existsSync, statSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import { pathToFileURL } from "url";
@@ -18,7 +17,23 @@ import {
   type CallToolRequest,
 } from "@modelcontextprotocol/sdk/types.js";
 
-import axios, { type AxiosError } from "axios";
+import type { AxiosError, AxiosRequestConfig } from "axios";
+
+import {
+  MAIN_URL,
+  WSLOJA_URL,
+  ToolInputError,
+  ifoodHttp,
+  redactSecretString,
+  redactSecrets,
+  safePathSegment,
+} from "./security/net.js";
+import { EncryptedJsonFile } from "./security/secure-file.js";
+import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
+import { CheckoutGuard, GuardError, guardFromEnv } from "./checkout/guard.js";
+import { startLocalApprovalServer } from "./checkout/approval-server.js";
+
+export { MAIN_URL };
 
 export interface McpToolDefinition {
   name: string;
@@ -38,12 +53,11 @@ export interface McpToolDefinition {
   requiresAccessKey?: boolean;
   /** Adds x-ifood-device-payment-secret header (required for checkout). */
   requiresDevicePaymentSecret?: boolean;
+  /** Handled inside this server (no iFood HTTP call). */
+  local?: boolean;
+  /** Changes an existing cart: voids any pending checkout approval for it. */
+  mutatesCart?: boolean;
 }
-
-export const MAIN_URL =
-  process.env.IFOOD_MAIN_URL || "https://www.ifood.com.br/site-api";
-const WSLOJA_URL =
-  process.env.IFOOD_WSLOJA_URL || "https://wsloja.ifood.com.br/ifood-ws-v3";
 
 export interface TokenProvider {
   getValidToken(): Promise<{
@@ -55,52 +69,11 @@ export interface TokenProvider {
   }>;
 }
 
-const TOKEN_FILE = join(homedir(), ".ifood-tokens.json");
-
-function loadPersistedTokens(): { accessToken: string } {
-  try {
-    const raw = readFileSync(TOKEN_FILE, "utf-8");
-    return JSON.parse(raw);
-  } catch {
-    return { accessToken: "" };
-  }
-}
-
-function persistTokens(tokens: { accessToken: string }) {
-  try {
-    writeFileSync(TOKEN_FILE, JSON.stringify(tokens, null, 2), "utf-8");
-  } catch {
-    // best-effort
-  }
-}
-
-function jwtExp(token: string): number {
-  try {
-    const payload = token.split(".")[1];
-    const decoded = JSON.parse(Buffer.from(payload, "base64url").toString());
-    return decoded.exp ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function isTokenExpired(token: string, marginSec = 30): boolean {
-  if (!token) return true;
-  const exp = jwtExp(token);
-  return Date.now() / 1000 >= exp - marginSec;
-}
-
-function getAccessToken(): string {
-  const persisted = loadPersistedTokens();
-  if (persisted.accessToken && !isTokenExpired(persisted.accessToken)) {
-    return persisted.accessToken;
-  }
-  const envToken = process.env.IFOOD_ACCESS_TOKEN || "";
-  if (envToken && !isTokenExpired(envToken)) {
-    return envToken;
-  }
-  return envToken; // return even if expired so we get a proper 401
-}
+/** Per-call context: who is calling and the checkout guard that protects their money. */
+export type ToolContext = {
+  userKey: string;
+  guard?: CheckoutGuard;
+};
 
 function getDefaultHeaders(opts: {
   accountId: string;
@@ -131,18 +104,64 @@ function getDefaultHeaders(opts: {
   };
 }
 
+/* ------------------------- stdio token provider -------------------------- */
+
+type StoredPair = { accessToken: string; refreshToken: string };
+
+/** Where stdio mode keeps refreshed tokens — encrypted, never plaintext. */
+const TOKEN_FILE = process.env.IFOOD_TOKEN_FILE || join(homedir(), ".ifood-mcp", "tokens.enc");
+/** Plaintext file written by older versions of this server. */
+const LEGACY_TOKEN_FILE = join(homedir(), ".ifood-tokens.json");
+
+/**
+ * stdio-mode tokens: from env (IFOOD_ACCESS_TOKEN / IFOOD_REFRESH_TOKEN),
+ * refreshed automatically. Refreshed pairs are persisted only when
+ * IFOOD_TOKEN_ENCRYPTION_KEY is set, and only encrypted (AES-256-GCM, 0600).
+ */
 export class EnvTokenProvider implements TokenProvider {
+  private pair?: StoredPair;
+  private loaded = false;
+  private refreshing?: Promise<void>;
+  private readonly file?: EncryptedJsonFile<StoredPair>;
+
+  constructor() {
+    const key = process.env.IFOOD_TOKEN_ENCRYPTION_KEY;
+    if (key) this.file = new EncryptedJsonFile<StoredPair>(TOKEN_FILE, key);
+  }
+
+  private async load() {
+    if (this.loaded) return;
+    this.loaded = true;
+    const env: StoredPair = {
+      accessToken: process.env.IFOOD_ACCESS_TOKEN || "",
+      refreshToken: process.env.IFOOD_REFRESH_TOKEN || "",
+    };
+    const stored = this.file ? await this.file.read() : null;
+    // Prefer whichever access token lives longer (a fresh .env beats an old file).
+    this.pair = stored && jwtExp(stored.accessToken) > jwtExp(env.accessToken) ? stored : env;
+  }
+
   async getValidToken(): Promise<{ token: string | null; accountId: string; error?: string }> {
-    const token = getAccessToken();
+    await this.load();
     const accountId = process.env.IFOOD_ACCOUNT_ID || "";
+    if (this.pair && isExpired(this.pair.accessToken) && this.pair.refreshToken) {
+      this.refreshing ??= this.refresh().finally(() => (this.refreshing = undefined));
+      await this.refreshing;
+    }
+    const token = this.pair?.accessToken || "";
     if (!token) {
-      return {
-        token: null,
-        accountId,
-        error: "Not authenticated. Set IFOOD_ACCESS_TOKEN in the .env file.",
-      };
+      return { token: null, accountId, error: "Not authenticated. Set IFOOD_ACCESS_TOKEN in the environment." };
     }
     return { token, accountId };
+  }
+
+  private async refresh() {
+    const next = await refreshIfoodTokens(this.pair!.refreshToken);
+    if (!next) return;
+    this.pair = next;
+    if (this.file) {
+      await this.file.write(next).catch((e) => console.error(`[ifood-mcp] could not save tokens: ${(e as Error).message}`));
+    }
   }
 }
 
@@ -254,6 +273,23 @@ export const toolDefinitions: McpToolDefinition[] = [
     pathTemplate: "/v4/customers/me/orders",
     baseUrl: "main",
     queryParams: ["page", "size"],
+    requiresAuth: true,
+  },
+  {
+    name: "ifood_active_orders",
+    description:
+      "List orders that are still in progress (status ONGOING) — use this to track a recent order. Then call ifood_order_detail for the full status history.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        page: { type: "number", description: "Page number (default 0)" },
+        size: { type: "number", description: "Results per page (default 10)" },
+      },
+    },
+    method: "get",
+    pathTemplate: "/v4/customers/me/orders",
+    baseUrl: "main",
+    queryParams: ["page", "size", "status"],
     requiresAuth: true,
   },
   {
@@ -655,6 +691,7 @@ export const toolDefinitions: McpToolDefinition[] = [
     bodyParams: ["id", "now", "deliveryBy"],
     requiresAuth: true,
     requiresAccessKey: true,
+    mutatesCart: true,
   },
   {
     name: "ifood_cart_set_payment_method",
@@ -678,24 +715,74 @@ export const toolDefinitions: McpToolDefinition[] = [
     bodyUnwrap: "paymentMethods",
     requiresAuth: true,
     requiresAccessKey: true,
+    mutatesCart: true,
   },
 
-  // ─── Checkout ────────────────────────────────────────────────────────────────
+  // ─── Checkout (human approval required) ─────────────────────────────────────
   {
-    name: "ifood_checkout",
+    name: "ifood_checkout_request_approval",
     description:
-      "Place the order (checkout). Provide the full checkout payload including paymentSources, signature and cartRequest (the stringified cart response from ifood_cart_create).",
+      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total — they approve it with their own PIN. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
     inputSchema: {
       type: "object",
       properties: {
-        cartId: { type: "string", description: "Cart UUID" },
+        cartId: { type: "string", description: "Cart UUID from ifood_cart_create" },
+        expectedItems: {
+          type: "array",
+          description: "Exactly what the user asked for: catalog item id, quantity and a human-readable name.",
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              quantity: { type: "number" },
+              name: { type: "string" },
+            },
+            required: ["id", "quantity"],
+          },
+        },
+        expectedTotal: {
+          type: "number",
+          description: "Exact total to be charged, in reais (e.g. 45.90), including delivery fee.",
+        },
         checkoutPayload: {
           type: "object",
           description:
-            "Full checkout payload: { paymentSources: { sources, contextInfo }, signature, cartRequest }",
+            "Checkout payload: { paymentSources: { sources, contextInfo }, signature, cartRequest? }. Omit cartRequest to let the server attach the latest iFood cart response.",
         },
       },
-      required: ["cartId", "checkoutPayload"],
+      required: ["cartId", "expectedItems", "expectedTotal", "checkoutPayload"],
+    },
+    method: "local",
+    pathTemplate: "",
+    baseUrl: "main",
+    requiresAuth: true,
+    local: true,
+  },
+  {
+    name: "ifood_checkout_status",
+    description:
+      "Check whether the user has approved a checkout (pending / approved / rejected / expired / invalidated / used / succeeded / failed).",
+    inputSchema: {
+      type: "object",
+      properties: { approvalId: { type: "string", description: "From ifood_checkout_request_approval" } },
+      required: ["approvalId"],
+    },
+    method: "local",
+    pathTemplate: "",
+    baseUrl: "main",
+    requiresAuth: true,
+    local: true,
+  },
+  {
+    name: "ifood_checkout",
+    description:
+      "Step 2 of paying: place the order the user approved. Takes only the approvalId — the server sends exactly the payload the user approved, once. If this fails, check ifood_active_orders before asking for a new approval (the order may have gone through).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        approvalId: { type: "string", description: "Approved id from ifood_checkout_request_approval" },
+      },
+      required: ["approvalId"],
     },
     method: "post",
     pathTemplate: "/v1/carts/{cartId}/checkout",
@@ -711,18 +798,8 @@ export const toolDefinitions: McpToolDefinition[] = [
 const toolMap = new Map(toolDefinitions.map((t) => [t.name, t]));
 
 function buildPath(template: string, args: Record<string, unknown>): string {
-  let path = template;
-  const matches = template.match(/\{([^}]+)\}/g);
-  if (matches) {
-    for (const m of matches) {
-      const key = m.slice(1, -1);
-      const val = args[key];
-      if (val !== undefined && val !== null) {
-        path = path.replace(m, String(val));
-      }
-    }
-  }
-  return path;
+  // Every {param} must be present and a safe single path segment (no "../", "/", "?" …).
+  return template.replace(/\{([^}]+)\}/g, (_m, key: string) => safePathSegment(key, args[key]));
 }
 
 function buildQuery(
@@ -753,6 +830,9 @@ function buildQuery(
   if (def.name === "ifood_browse_page" || def.name === "ifood_categories") {
     params.channel = "IFOOD";
   }
+  if (def.name === "ifood_active_orders") {
+    params.status = "ONGOING";
+  }
   if (def.name === "ifood_reviews") {
     const filter = {
       restaurantUuid: String(args.merchantId ?? ""),
@@ -780,27 +860,95 @@ function buildBody(
   return Object.keys(body).length > 0 ? body : undefined;
 }
 
+function textResult(text: string, isError = false): CallToolResult {
+  return { content: [{ type: "text", text }], ...(isError ? { isError: true } : {}) };
+}
+
+function jsonResult(value: unknown): CallToolResult {
+  return textResult(JSON.stringify(value, null, 2));
+}
+
+/** Tools implemented by this server itself (checkout approval bookkeeping). */
+function executeLocalTool(
+  def: McpToolDefinition,
+  args: Record<string, unknown>,
+  ctx: ToolContext | undefined
+): CallToolResult {
+  const guard = ctx?.guard;
+  if (!guard || !ctx) return textResult("Checkout approval is not available in this server.", true);
+  try {
+    if (def.name === "ifood_checkout_request_approval") {
+      const a = guard.requestApproval(ctx.userKey, {
+        cartId: args.cartId,
+        checkoutPayload: args.checkoutPayload,
+        expectedItems: args.expectedItems,
+        expectedTotal: args.expectedTotal,
+      });
+      return jsonResult({
+        ...guard.publicView(a),
+        warnings: a.summary.warnings,
+        nextSteps:
+          "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova com o PIN dele. Depois consulte ifood_checkout_status e, quando estiver 'approved', chame ifood_checkout com o approvalId. Não altere o carrinho até lá.",
+      });
+    }
+    if (def.name === "ifood_checkout_status") {
+      const id = typeof args.approvalId === "string" ? args.approvalId : "";
+      const a = guard.getForUser(ctx.userKey, id);
+      if (!a) return textResult("Approval not found.", true);
+      return jsonResult(guard.publicView(a));
+    }
+  } catch (e) {
+    if (e instanceof GuardError) return textResult(e.message, true);
+    throw e;
+  }
+  return textResult(`Unknown local tool: ${def.name}`, true);
+}
+
 export async function executeTool(
   def: McpToolDefinition,
   args: Record<string, unknown>,
-  tokenProvider: TokenProvider = defaultProvider
+  tokenProvider: TokenProvider = defaultProvider,
+  ctx?: ToolContext
 ): Promise<CallToolResult> {
-  const baseUrl = def.baseUrl === "wsloja" ? WSLOJA_URL : MAIN_URL;
-  const url = `${baseUrl}${buildPath(def.pathTemplate, args)}`;
+  if (def.local) return executeLocalTool(def, args, ctx);
+
+  // Checkout: only ever with an approval the human granted; payload comes from the server.
+  let approvalId: string | undefined;
+  if (def.name === "ifood_checkout") {
+    if (!ctx?.guard) return textResult("Checkout is disabled: no approval guard configured.", true);
+    try {
+      const { cartId, payload, approval } = ctx.guard.consume(ctx.userKey, args.approvalId);
+      approvalId = approval.id;
+      args = { cartId, checkoutPayload: payload };
+    } catch (e) {
+      if (e instanceof GuardError) return textResult(e.message, true);
+      throw e;
+    }
+  }
+
+  let url: string;
+  try {
+    const baseUrl = def.baseUrl === "wsloja" ? WSLOJA_URL : MAIN_URL;
+    url = `${baseUrl}${buildPath(def.pathTemplate, args)}`;
+  } catch (e) {
+    if (e instanceof ToolInputError) {
+      if (approvalId) ctx?.guard?.markResult(approvalId, false, e.message);
+      return textResult(e.message, true);
+    }
+    throw e;
+  }
   const query = buildQuery(def, args);
   const body = buildBody(def, args);
 
   const { token, accountId, deviceId, sessionId, error } = await tokenProvider.getValidToken();
   if (def.requiresAuth && !token) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: error ?? "Not authenticated.",
-        },
-      ],
-      isError: true,
-    };
+    if (approvalId) ctx?.guard?.markResult(approvalId, false, "not authenticated");
+    return textResult(error ?? "Not authenticated.", true);
+  }
+
+  // A cart change voids any approval for that cart — before we even try it.
+  if (def.mutatesCart && ctx?.guard && typeof args.cartId === "string") {
+    ctx.guard.cartWillChange(ctx.userKey, args.cartId);
   }
 
   const headers: Record<string, string> = {
@@ -832,13 +980,7 @@ export async function executeTool(
     headers["referer"] = `https://www.ifood.com.br/busca?q=${encodeURIComponent(String(args.term ?? ""))}`;
   }
 
-  const config: {
-    method: string;
-    url: string;
-    params?: Record<string, string>;
-    data?: unknown;
-    headers: Record<string, string>;
-  } = { method: def.method, url, headers };
+  const config: AxiosRequestConfig = { method: def.method, url, headers };
 
   if (Object.keys(query).length > 0) config.params = query;
 
@@ -869,18 +1011,17 @@ export async function executeTool(
   }
 
   try {
-    const res = await axios(config);
+    const res = await ifoodHttp.request(config);
 
-    // Persist fresh token if provided in response (future-proof)
-    const newToken =
-      res.data?.accessToken || res.data?.access_token;
-    if (newToken) {
-      persistTokens({ accessToken: newToken });
+    if (ctx?.guard) {
+      if (def.name === "ifood_cart_create") ctx.guard.recordCartCreate(ctx.userKey, args, res.data);
+      else if (def.mutatesCart && typeof args.cartId === "string") {
+        ctx.guard.recordCartUpdate(ctx.userKey, args.cartId, res.data);
+      }
+      if (approvalId) ctx.guard.markResult(approvalId, true, `HTTP ${res.status}`);
     }
 
-    return {
-      content: [{ type: "text", text: JSON.stringify(res.data, null, 2) }],
-    };
+    return textResult(JSON.stringify(redactSecrets(res.data), null, 2));
   } catch (err) {
     const axErr = err as AxiosError<{
       message?: string;
@@ -889,42 +1030,55 @@ export async function executeTool(
     }>;
     const status = axErr.response?.status;
     const data = axErr.response?.data;
-    const msg =
-      data?.message ||
-      data?.error ||
-      data?.description ||
+    const rawMsg =
+      (typeof data?.message === "string" && data.message) ||
+      (typeof data?.error === "string" && data.error) ||
+      (typeof data?.description === "string" && data.description) ||
       axErr.message ||
       "Unknown error";
+    const msg = redactSecretString(String(rawMsg)).slice(0, 500);
+
+    if (approvalId) {
+      ctx?.guard?.markResult(approvalId, false, `HTTP ${status ?? "network"}: ${msg}`);
+    }
+    const checkoutHint = approvalId
+      ? " The order MAY still have been placed — check ifood_active_orders before requesting a new approval."
+      : "";
 
     if (status === 401) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Authentication failed (401). The iFood token has expired — re-authenticate via the login page or update IFOOD_ACCESS_TOKEN in .env.",
-          },
-        ],
-        isError: true,
-      };
+      return textResult(
+        "Authentication failed (401). The iFood token has expired — re-authenticate via the login page or update IFOOD_ACCESS_TOKEN." +
+          checkoutHint,
+        true
+      );
     }
 
-    console.error(
-      `[ifood-mcp] FAIL tool=${def.name} ${def.method.toUpperCase()} ${url} status=${status ?? "network"} msg="${msg}"`
-    );
-    return {
-      content: [
-        {
-          type: "text",
-          text: `API Error (${status ?? "unknown"}): ${msg}`,
-        },
-      ],
-      isError: true,
-    };
+    console.error(`[ifood-mcp] FAIL tool=${def.name} ${def.method.toUpperCase()} ${def.pathTemplate} status=${status ?? "network"}`);
+    return textResult(`API Error (${status ?? "unknown"}): ${msg}${checkoutHint}`, true);
   }
 }
 
+/** Ask iFood who owns a token. Used to verify pasted tokens before trusting them. */
+export async function fetchCustomerMe(
+  token: string,
+  ids: { accountId: string; deviceId: string; sessionId: string }
+): Promise<boolean> {
+  try {
+    const res = await ifoodHttp.get(`${MAIN_URL}/v1/customers/me`, {
+      headers: { ...getDefaultHeaders(ids), authorization: `Bearer ${token}` },
+    });
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+/* --------------------------------- stdio --------------------------------- */
+
+let stdioGuard: CheckoutGuard | undefined;
+
 const mcpServer = new McpServer(
-  { name: "@aol/ifood-mcp", version: "1.0.0" },
+  { name: "@aol/ifood-mcp", version: "1.1.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -945,18 +1099,38 @@ server.setRequestHandler(
     const { name, arguments: args } = request.params;
     const def = toolMap.get(name);
     if (!def) {
-      return {
-        content: [{ type: "text", text: `Unknown tool: ${name}` }],
-        isError: true,
-      };
+      return textResult(`Unknown tool: ${name}`, true);
     }
     const safeArgs = (args as Record<string, unknown>) || {};
     console.error(`[ifood-mcp] tools/call name=${name}`);
-    return executeTool(def, safeArgs);
+    return executeTool(def, safeArgs, defaultProvider, { userKey: "local", guard: stdioGuard });
   }
 );
 
+function warnAboutPlaintextSecrets() {
+  if (existsSync(LEGACY_TOKEN_FILE)) {
+    console.error(
+      `[ifood-mcp] WARNING: ${LEGACY_TOKEN_FILE} holds an iFood token in PLAINTEXT (written by an older version). Delete it.`
+    );
+  }
+  try {
+    const st = statSync(".env");
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      console.error("[ifood-mcp] WARNING: .env is readable by other users. Run: chmod 600 .env");
+    }
+  } catch {
+    // no .env here
+  }
+}
+
 export async function main() {
+  warnAboutPlaintextSecrets();
+  const port = Number(process.env.APPROVAL_PORT ?? 3939);
+  stdioGuard = guardFromEnv(`http://127.0.0.1:${port}`);
+  if (stdioGuard.enabled) startLocalApprovalServer(stdioGuard, port);
+  else console.error("[ifood-mcp] checkout disabled (set CHECKOUT_APPROVAL_PIN to enable approved purchases)");
+  setInterval(() => stdioGuard?.sweep(), 5 * 60_000).unref();
+
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
 }

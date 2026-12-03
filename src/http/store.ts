@@ -6,12 +6,19 @@
 import { randomBytes, randomUUID } from "crypto";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
+import { InvalidClientMetadataError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+
+import { describeRedirectPolicy, isRedirectUriAllowed } from "./security.js";
+
+const nowSec = () => Math.floor(Date.now() / 1000);
 
 function randomId(bytes = 16): string {
   return randomBytes(bytes).toString("hex");
 }
 
 /* ----------------------------- DCR clients -------------------------------- */
+
+const MAX_CLIENTS = 500;
 
 export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   private clients = new Map<string, OAuthClientInformationFull>();
@@ -23,6 +30,20 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
   async registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">
   ): Promise<OAuthClientInformationFull> {
+    // Only let clients register callbacks we trust; otherwise anyone could
+    // register "evil.com/callback" and phish an authorization out of you.
+    const bad = (client.redirect_uris ?? []).filter((u) => !isRedirectUriAllowed(String(u)));
+    if (!client.redirect_uris?.length || bad.length) {
+      console.warn(`[security] client registration refused: redirect_uris ${bad.join(", ") || "(none)"}`);
+      throw new InvalidClientMetadataError(
+        `redirect_uri not allowed. Allowed: ${describeRedirectPolicy()}. Configure ALLOWED_REDIRECT_HOSTS / ALLOWED_REDIRECT_SCHEMES.`
+      );
+    }
+    if (this.clients.size >= MAX_CLIENTS) {
+      // drop the oldest registration
+      const oldest = this.clients.keys().next().value;
+      if (oldest) this.clients.delete(oldest);
+    }
     const full: OAuthClientInformationFull = {
       ...client,
       client_id: `ifood_${randomId(12)}`,
@@ -60,10 +81,28 @@ export type PendingAuthFlow = {
   otpToken?: string;
   /** Masked email returned by step 4 — shown as a hint when prompting for the real email. */
   maskedEmail?: string;
+  /** One-shot error message for the next page render (kept server-side, never in URLs). */
+  flash?: string;
+  /** How many OTPs this flow has sent. */
+  otpSends?: number;
+  /** How many code/email/token submissions this flow has had. */
+  verifyAttempts?: number;
 };
+
+const MAX_PENDING_FLOWS = 200;
 
 export class PendingAuthStore {
   private flows = new Map<string, PendingAuthFlow>();
+
+  isFull(): boolean {
+    this.sweep();
+    return this.flows.size >= MAX_PENDING_FLOWS;
+  }
+
+  sweep(): void {
+    const t = nowSec();
+    for (const [id, f] of this.flows) if (f.expiresAt < t) this.flows.delete(id);
+  }
 
   create(
     partial: Omit<PendingAuthFlow, "flowId" | "createdAt" | "expiresAt" | "deviceId" | "sessionId"> &
@@ -119,6 +158,11 @@ export type AuthCode = {
 
 export class AuthCodeStore {
   private codes = new Map<string, AuthCode>();
+
+  sweep(): void {
+    const t = nowSec();
+    for (const [c, ac] of this.codes) if (ac.expiresAt < t) this.codes.delete(c);
+  }
 
   create(partial: Omit<AuthCode, "code" | "expiresAt">, ttlSec = 60): AuthCode {
     const ac: AuthCode = {
@@ -182,6 +226,21 @@ export class RefreshTokenStore {
     if (r.expiresAt < Math.floor(Date.now() / 1000)) return undefined;
     return r;
   }
+
+  countForUser(userSub: string): number {
+    let n = 0;
+    for (const r of this.tokens.values()) if (r.userSub === userSub && r.expiresAt >= nowSec()) n++;
+    return n;
+  }
+
+  revokeAllForUser(userSub: string): void {
+    for (const [t, r] of this.tokens) if (r.userSub === userSub) this.tokens.delete(t);
+  }
+
+  sweep(): void {
+    const t = nowSec();
+    for (const [k, r] of this.tokens) if (r.expiresAt < t) this.tokens.delete(k);
+  }
 }
 
 /* ------------------- Per-user iFood API tokens (downstream) --------------- */
@@ -207,6 +266,10 @@ export class UserTokenStore {
 
   has(userSub: string): boolean {
     return this.byId.has(userSub);
+  }
+
+  delete(userSub: string): void {
+    this.byId.delete(userSub);
   }
 
   allIds(): string[] {

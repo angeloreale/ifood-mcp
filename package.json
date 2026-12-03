@@ -1,6 +1,6 @@
 {
   "name": "@aol/ifood-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Unofficial Model Context Protocol server for iFood — browse restaurants, search food, manage cart and place orders via AI.",
   "type": "module",
   "main": "build/index.js",
@@ -27,7 +27,8 @@
     "dev:stdio": "tsx watch src/index.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "test": "tsx --test test/*.test.ts"
   },
   "keywords": [
     "mcp",
@@ -42,14 +43,17 @@
     "brazil"
   ],
   "author": "Ari Oliveira",
+  "contributors": [
+    "klvnblst (https://github.com/klvnblst)"
+  ],
   "license": "MIT",
-  "homepage": "https://github.com/AriOliv/ifood-mcp#readme",
+  "homepage": "https://github.com/klvnblst/ifood-mcp#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AriOliv/ifood-mcp.git"
+    "url": "git+https://github.com/klvnblst/ifood-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/AriOliv/ifood-mcp/issues"
+    "url": "https://github.com/klvnblst/ifood-mcp/issues"
   },
   "engines": {
     "node": ">=20.0.0"
@@ -59,6 +63,7 @@
     "axios": "^1.9.0",
     "dotenv": "^16.4.5",
     "express": "^4.21.2",
+    "express-rate-limit": "^8.7.5",
     "jose": "^5.10.0"
   },
   "devDependencies": {
@@ -66,5 +71,8 @@
     "@types/node": "^22.15.2",
     "tsx": "^4.19.2",
     "typescript": "^5.8.3"
+  },
+  "overrides": {
+    "qs": "^6.17.1"
   }
 }

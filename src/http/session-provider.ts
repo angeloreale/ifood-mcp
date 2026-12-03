@@ -2,32 +2,15 @@
  * SessionTokenProvider — a TokenProvider backed by the per-user UserTokenStore.
  * When a tool calls the iFood API and the access token is stale, we
  * transparently refresh using the stored refresh token and write the new pair
- * back to the store.
+ * back to the store (memory only — never to disk).
  */
 
-import axios from "axios";
-
 import type { TokenProvider } from "../index.js";
-import { MAIN_URL } from "../index.js";
+import { isExpired, refreshIfoodTokens } from "../ifood-refresh.js";
 import type { UserTokenStore } from "./store.js";
 
-function jwtExp(token: string): number {
-  try {
-    const p = token.split(".")[1];
-    const decoded = JSON.parse(Buffer.from(p, "base64url").toString());
-    return decoded.exp ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function expired(token: string, marginSec = 30): boolean {
-  if (!token) return true;
-  return Date.now() / 1000 >= jwtExp(token) - marginSec;
-}
-
-const REFRESH_URL =
-  process.env.IFOOD_REFRESH_URL || `${MAIN_URL}/v1/auth/token`;
+/** One in-flight refresh per user, so concurrent calls don't burn the refresh token twice. */
+const inflight = new Map<string, Promise<string | null>>();
 
 export class SessionTokenProvider implements TokenProvider {
   constructor(
@@ -35,30 +18,24 @@ export class SessionTokenProvider implements TokenProvider {
     private readonly store: UserTokenStore
   ) {}
 
-  async refreshAccessToken(): Promise<string | null> {
-    const pair = this.store.get(this.userSub);
-    if (!pair?.refreshToken || expired(pair.refreshToken)) return null;
-
-    try {
-      const res = await axios.post(
-        REFRESH_URL,
-        { refreshToken: pair.refreshToken, grantType: "refresh_token" },
-        { headers: { "content-type": "application/json" } }
-      );
-      const newAccess = res.data?.accessToken || res.data?.access_token;
-      const newRefresh = res.data?.refreshToken || res.data?.refresh_token;
-      if (newAccess) {
-        this.store.set(this.userSub, {
-          ...pair,
-          accessToken: newAccess,
-          refreshToken: newRefresh || pair.refreshToken,
-        });
-        return newAccess;
-      }
-    } catch {
-      // refresh failed — user must re-authenticate
+  refreshAccessToken(): Promise<string | null> {
+    let p = inflight.get(this.userSub);
+    if (!p) {
+      p = this.doRefresh().finally(() => inflight.delete(this.userSub));
+      inflight.set(this.userSub, p);
     }
-    return null;
+    return p;
+  }
+
+  private async doRefresh(): Promise<string | null> {
+    const pair = this.store.get(this.userSub);
+    if (!pair?.refreshToken) return null;
+    const next = await refreshIfoodTokens(pair.refreshToken);
+    if (!next) return null;
+    // The user may have logged out while we were refreshing.
+    if (!this.store.has(this.userSub)) return null;
+    this.store.set(this.userSub, { ...pair, ...next });
+    return next.accessToken;
   }
 
   async getValidToken(): Promise<{
@@ -79,15 +56,13 @@ export class SessionTokenProvider implements TokenProvider {
 
     const ids = { deviceId: pair.deviceId, sessionId: pair.sessionId };
 
-    if (!expired(pair.accessToken)) {
+    if (!isExpired(pair.accessToken)) {
       return { token: pair.accessToken, accountId: pair.accountId, ...ids };
     }
 
-    if (pair.refreshToken && !expired(pair.refreshToken)) {
-      const newToken = await this.refreshAccessToken();
-      if (newToken) {
-        return { token: newToken, accountId: pair.accountId, ...ids };
-      }
+    const newToken = await this.refreshAccessToken();
+    if (newToken) {
+      return { token: newToken, accountId: pair.accountId, ...ids };
     }
 
     return {
@@ -108,7 +83,7 @@ export function startTokenRefreshLoop(store: UserTokenStore, intervalMs = 60_000
       const pair = store.get(userSub);
       if (!pair) continue;
       // Refresh if the access token expires within 120s
-      if (!expired(pair.accessToken, 120)) continue;
+      if (!isExpired(pair.accessToken, 120)) continue;
       new SessionTokenProvider(userSub, store).refreshAccessToken().catch(() => {});
     }
   }, intervalMs);
