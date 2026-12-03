@@ -95,7 +95,7 @@ test("exclude words", () => {
 });
 
 test("size parsing", () => {
-  assert.deepEqual(parseSize("Leite Condensado Lata 395g"), { label: "395g", amount: 0.395, unit: "kg" });
+  assert.deepEqual(parseSize("Leite Condensado Lata 395g"), { label: "395g", amount: 0.395, unit: "kg", multiplied: false });
   assert.equal(parseSize("Suspiro 200 Gramas")?.label, "200g");
   assert.equal(parseSize("Refrigerante 1,5L")?.amount, 1.5);
   assert.equal(parseSize("Kit 3 x 395g")?.amount, 1.185);
@@ -191,4 +191,23 @@ test("price per piece: the big box wins when it is cheaper per comprimido", () =
   assert.equal(byPiece[0].pricePerPiece, 0.43);
   assert.equal(byPiece[0].pieceName, "comprimido");
   assert.equal(byPiece[2].pricePerPiece, undefined); // drops: no piece count
+});
+
+test("pet: ração per kg, and a kit of sachês is priced on the whole kit", () => {
+  const pet = {
+    sections: [
+      store("p-a", "Pet A", 0, [
+        item("r10", "Ração Marca Z Cães Adultos 10,1kg", 18990),
+        item("r3", "Ração Marca Z Cães Adultos 3kg", 6490),
+        item("s12", "Kit 12 Sachês Marca Z Cães 100g", 3000),
+      ]),
+    ],
+  };
+  const o = comparePrices(pet, { term: "marca z", sortBy: "price_per_unit" }).offers;
+  assert.deepEqual(o.map((x) => x.itemId), ["r10", "r3", "s12"]);
+  assert.equal(o[0].pricePerKgOrL, 18.8); // 189.90 / 10.1
+  const kit = o.find((x) => x.itemId === "s12")!;
+  assert.equal(kit.size, "12x 100g");
+  assert.equal(kit.pricePerKgOrL, 25); // 30.00 / 1.2kg, not 30.00 / 0.1kg
+  assert.equal(kit.pricePerPiece, 2.5);
 });

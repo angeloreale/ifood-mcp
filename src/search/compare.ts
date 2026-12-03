@@ -120,7 +120,9 @@ function readPricing(item: Obj): { price?: number; original?: number; type?: str
 }
 
 /** "Leite Condensado Moça Lata 395g" → 395 g; "Kit 3 x 395g" → 1185 g; "1,5L" → 1.5 L. */
-export function parseSize(name: string): { label: string; amount: number; unit: "kg" | "L" } | undefined {
+export function parseSize(
+  name: string
+): { label: string; amount: number; unit: "kg" | "L"; multiplied: boolean } | undefined {
   const n = normalize(name);
   const m = n.match(/(?:(\d+)\s*(?:x|un\w*\s+de)\s*)?(\d+(?:[.,]\d+)?)\s*(kg|kilos?|g|gr|gramas?|ml|l|lt|litros?)\b/);
   if (!m) return undefined;
@@ -130,10 +132,11 @@ export function parseSize(name: string): { label: string; amount: number; unit: 
   const u = m[3];
   const sym = /^(kg|kilo)/.test(u) ? "kg" : /^g/.test(u) ? "g" : u === "ml" ? "ml" : "L";
   const label = `${m[1] ? `${m[1]}x ` : ""}${m[2]}${sym}`;
-  if (/^(kg|kilo)/.test(u)) return { label, amount: mult * qty, unit: "kg" };
-  if (/^g/.test(u)) return { label, amount: (mult * qty) / 1000, unit: "kg" };
-  if (u === "ml") return { label, amount: (mult * qty) / 1000, unit: "L" };
-  return { label, amount: mult * qty, unit: "L" };
+  const multiplied = !!m[1];
+  if (/^(kg|kilo)/.test(u)) return { label, amount: mult * qty, unit: "kg", multiplied };
+  if (/^g/.test(u)) return { label, amount: (mult * qty) / 1000, unit: "kg", multiplied };
+  if (u === "ml") return { label, amount: (mult * qty) / 1000, unit: "L", multiplied };
+  return { label, amount: mult * qty, unit: "L", multiplied };
 }
 
 const PIECE_NAMES: [RegExp, string][] = [
@@ -218,7 +221,12 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
         const dInfo = isObj(m?.deliveryInfo) ? m.deliveryInfo : undefined;
         const fee = dInfo ? toReais(dInfo.fee) : undefined;
         const tMin = dInfo?.timeMinMinutes, tMax = dInfo?.timeMaxMinutes;
-        const size = parseSize(node.name as string);
+        const pieces = parsePieces(node.name as string);
+        let size = parseSize(node.name as string);
+        // "Kit 12 Sachês 100g" = 12 × 100g: the size is per piece.
+        if (size && !size.multiplied && pieces && pieces.count > 1) {
+          size = { ...size, label: `${pieces.count}x ${size.label}`, amount: size.amount * pieces.count, multiplied: true };
+        }
         const offer: PriceOffer = {
           item: node.name as string,
           itemId: typeof node.id === "string" ? node.id : undefined,
@@ -237,7 +245,6 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
           pricePerKgOrL: size ? round2(price / size.amount) : undefined,
           perUnit: size?.unit,
         };
-        const pieces = parsePieces(node.name as string);
         if (pieces && pieces.count > 1) {
           offer.pieces = pieces.count;
           offer.pieceName = pieces.name;
