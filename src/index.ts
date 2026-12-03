@@ -32,6 +32,7 @@ import { EncryptedJsonFile } from "./security/secure-file.js";
 import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError, guardFromEnv } from "./checkout/guard.js";
 import { startLocalApprovalServer } from "./checkout/approval-server.js";
+import { MAX_BRANDS, comparePrices, searchTermsFor } from "./search/compare.js";
 
 export { MAIN_URL };
 
@@ -57,6 +58,8 @@ export interface McpToolDefinition {
   local?: boolean;
   /** Changes an existing cart: voids any pending checkout approval for it. */
   mutatesCart?: boolean;
+  /** Reshapes iFood's response before it is returned to the client. */
+  transform?: (data: unknown, args: Record<string, unknown>) => unknown;
 }
 
 export interface TokenProvider {
@@ -211,6 +214,27 @@ const SEARCH_BODY = {
     "groceries-details",
     "home-tab",
   ],
+  "supported-filters": [
+    "DEFAULT_SORTING",
+    "DISTANCE_FILTER",
+    "QUICK_FILTER_DELIVERY_FEE",
+    "QUICK_FILTER_IFOOD_DELIVERY",
+    "QUICK_FILTER_SUPER_RESTAURANT",
+    "QUICK_FILTER_ONLINE_VR",
+    "QUICK_FILTER_MERCHANT_TYPE",
+    "QUICK_FILTER_STORE_TYPE",
+    "QUICK_FILTER_TAKEOUT",
+    "QUICK_FILTER_TOTAL_PRICE",
+    "QUICK_FILTER_DELIVERY_TIME",
+    "KEYWORD_TOGGLE",
+    "QUICK_FILTER_PROMOTION",
+    "SINGLE_SELECT_GRID",
+    "SINGLE_SELECT_RADIO",
+    "SINGLE_SELECT_WORDCLOUD",
+    "MULTI_SELECT_CHECK",
+    "SLIDER",
+    "TOGGLE",
+  ],
   "feed-feature-name": "",
   "faster-overrides": "",
 };
@@ -362,14 +386,16 @@ export const toolDefinitions: McpToolDefinition[] = [
   // ─── Search ──────────────────────────────────────────────────────────────────
   {
     name: "ifood_search",
-    description: "Search for restaurants or food items near a delivery location.",
+    description:
+      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). To find the cheapest product, prefer ifood_compare_prices.",
     inputSchema: {
       type: "object",
       properties: {
-        term: { type: "string", description: "Search query, e.g. 'pizza', 'açaí', 'sushi'" },
+        term: { type: "string", description: "Search query, e.g. 'pizza', 'açaí', 'leite condensado'" },
         latitude: { type: "number", description: "Delivery latitude" },
         longitude: { type: "number", description: "Delivery longitude" },
         size: { type: "number", description: "Number of results to return (default 20)" },
+        tab: { type: "string", enum: ["merchants", "items"], description: "merchants (default) or items" },
       },
       required: ["term", "latitude", "longitude"],
     },
@@ -379,6 +405,54 @@ export const toolDefinitions: McpToolDefinition[] = [
     queryParams: ["term", "latitude", "longitude", "size"],
     bodyUnwrap: "_searchBody",
     requiresAuth: true,
+  },
+  {
+    name: "ifood_compare_prices",
+    description:
+      "Find the cheapest offers of a product across all stores/markets near a location (e.g. 'leite condensado'). If the generic search doesn't find the product itself, call again with brands (e.g. ['nestle','italac']). Returns a compact list sorted by price (reais) with store, delivery fee, price with delivery, delivery time, price per kg/L and price per comprimido/cápsula (pharmacy). Names must contain every word of the term; read the names anyway, since items that merely contain the term (e.g. 'Morango com leite condensado') can still appear. Pass exclude to drop them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        term: { type: "string", description: "Product to look for, e.g. 'leite condensado'" },
+        latitude: { type: "number", description: "Delivery latitude (see ifood_addresses)" },
+        longitude: { type: "number", description: "Delivery longitude" },
+        sortBy: {
+          type: "string",
+          enum: ["price", "price_with_delivery", "price_per_unit", "price_per_piece"],
+          description:
+            "price (default), price_with_delivery, price_per_unit (R$/kg or R$/L — groceries) or price_per_piece (R$ per comprimido/cápsula/unidade — pharmacy packs of different sizes)",
+        },
+        brands: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: MAX_BRANDS,
+          description:
+            "Also search '<term> <brand>' for each brand (max 5) and merge the results. Use when the generic search doesn't find the product itself, e.g. ['nestle','italac','piracanjuba'].",
+        },
+        exclude: { type: "array", items: { type: "string" }, description: "Drop items whose name contains any of these words, e.g. ['morango','suspiro']" },
+        match: { type: "string", enum: ["all", "any"], description: "all (default): name must contain every word of term; any: no name filter" },
+        onlyAvailable: { type: "boolean", description: "Hide items iFood flags as unavailable (default false)" },
+        limit: { type: "number", description: "Max offers to return (default 15, max 100)" },
+        size: { type: "number", description: "How many search results to ask iFood for (default 40, max 100)" },
+      },
+      required: ["term", "latitude", "longitude"],
+    },
+    method: "post",
+    pathTemplate: "/v2/cardstack/search/results",
+    baseUrl: "main",
+    queryParams: ["term", "latitude", "longitude", "size"],
+    bodyUnwrap: "_searchBody",
+    requiresAuth: true,
+    transform: (data, args) =>
+      comparePrices(data, {
+        term: String(args.term ?? ""),
+        searchedTerms: searchTermsFor(String(args.term ?? ""), args.brands),
+        sortBy: args.sortBy as "price" | "price_with_delivery" | "price_per_unit" | "price_per_piece" | undefined,
+        exclude: Array.isArray(args.exclude) ? args.exclude.map(String) : undefined,
+        match: args.match === "any" ? "any" : "all",
+        onlyAvailable: args.onlyAvailable === true,
+        limit: typeof args.limit === "number" ? args.limit : undefined,
+      }),
   },
   {
     name: "ifood_filter_options",
@@ -815,9 +889,15 @@ function buildQuery(
   }
   // Inject static query params per tool
   if (def.name === "ifood_search") {
-    params.alias = "SEARCH_RESULTS_MERCHANT_TAB_GLOBAL";
+    params.alias = args.tab === "items" ? "SEARCH_RESULTS_ITEM_TAB_GLOBAL" : "SEARCH_RESULTS_MERCHANT_TAB_GLOBAL";
     params.channel = "IFOOD";
     if (!params.size) params.size = "20";
+  }
+  if (def.name === "ifood_compare_prices") {
+    params.alias = "SEARCH_RESULTS_ITEM_TAB_GLOBAL";
+    params.channel = "IFOOD";
+    const n = Number(params.size);
+    params.size = String(Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 100) : 40);
   }
   if (def.name === "ifood_merchant_info") {
     params.channel = "IFOOD";
@@ -974,7 +1054,7 @@ export async function executeTool(
   }
 
   // Per-tool extra headers
-  if (def.name === "ifood_search") {
+  if (def.name === "ifood_search" || def.name === "ifood_compare_prices") {
     headers["country"] = "BR";
     headers["origin"] = "https://www.ifood.com.br";
     headers["referer"] = `https://www.ifood.com.br/busca?q=${encodeURIComponent(String(args.term ?? ""))}`;
@@ -1012,6 +1092,28 @@ export async function executeTool(
 
   try {
     const res = await ifoodHttp.request(config);
+    let data: unknown = res.data;
+
+    // Price comparison with brands: one extra search per "<term> <brand>", merged.
+    if (def.name === "ifood_compare_prices") {
+      const extraTerms = searchTermsFor(String(args.term ?? ""), args.brands).slice(1);
+      if (extraTerms.length) {
+        const pages: unknown[] = [res.data];
+        for (const t of extraTerms) {
+          try {
+            const r = await ifoodHttp.request({
+              ...config,
+              params: { ...config.params, term: t },
+              headers: { ...headers, referer: `https://www.ifood.com.br/busca?q=${encodeURIComponent(t)}` },
+            });
+            pages.push(r.data);
+          } catch {
+            // one brand failing shouldn't sink the whole comparison
+          }
+        }
+        data = pages;
+      }
+    }
 
     if (ctx?.guard) {
       if (def.name === "ifood_cart_create") ctx.guard.recordCartCreate(ctx.userKey, args, res.data);
@@ -1021,7 +1123,8 @@ export async function executeTool(
       if (approvalId) ctx.guard.markResult(approvalId, true, `HTTP ${res.status}`);
     }
 
-    return textResult(JSON.stringify(redactSecrets(res.data), null, 2));
+    const out = def.transform ? def.transform(data, args) : data;
+    return textResult(JSON.stringify(redactSecrets(out), null, 2));
   } catch (err) {
     const axErr = err as AxiosError<{
       message?: string;

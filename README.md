@@ -11,9 +11,10 @@ Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) **não
 
 ## O que este servidor faz
 
-Este servidor dá aos assistentes de IA (Claude Code, Claude Desktop, Cursor, Codex etc.) acesso à sua conta do iFood. São 28 ferramentas, que permitem à IA:
+Este servidor dá aos assistentes de IA (Claude Code, Claude Desktop, Cursor, Codex etc.) acesso à sua conta do iFood. São 29 ferramentas, que permitem à IA:
 
 - 🔍 Buscar restaurantes e itens perto de você
+- 💰 Comparar o preço de um produto em todos os mercados, farmácias e lojas da região (ex.: qual o leite condensado mais barato, ou a dipirona mais barata por comprimido)
 - 🍔 Ver lojas, cardápios completos, detalhes de itens e avaliações
 - 🛒 Montar o carrinho com itens, forma de entrega e pagamento
 - 💳 Listar suas formas de pagamento e endereços salvos
@@ -175,7 +176,8 @@ claude mcp add --transport stdio ifood \
 ### 🔍 Busca
 | Ferramenta | Descrição |
 | --- | --- |
-| `ifood_search` | Busca restaurantes e itens por termo e localização |
+| `ifood_search` | Busca por termo e localização. `tab: "merchants"` (padrão) lista lojas; `tab: "items"` lista produtos de todas as lojas |
+| `ifood_compare_prices` | Compara o preço de um produto em todas as lojas e mercados próximos: do mais barato ao mais caro, com taxa de entrega, preço com entrega, preço por kg/L e, em farmácia, preço por comprimido/cápsula. Aceita `brands` para também buscar "<termo> <marca>" |
 | `ifood_filter_options` | Filtros de busca disponíveis (categorias, dieta, preço) |
 | `ifood_home` | Home da sua região |
 | `ifood_browse_page` | Páginas de navegação que aparecem na home |
@@ -242,7 +244,14 @@ Depois de conectar, peça ao seu assistente:
 "me mostre as últimas 30 avaliações do restaurante <id>"
 
 "existe algum cupom ativo na minha carteira pra delivery agora?"
+
+"procura leite condensado pra mim e me fala qual o mais barato, contando a entrega"
+
+"qual a dipirona mais barata por comprimido aqui perto?"
 ```
+
+> [!NOTE]
+> A busca genérica do iFood costuma trazer muito item sem relação (para "creme de leite", por exemplo). A `ifood_compare_prices` filtra pelo nome e manda para o fim da lista os itens em que o termo é só sabor ou ingrediente ("Morango com leite condensado"). Se mesmo assim o produto não aparecer, a resposta orienta o bot a buscar de novo com marcas: `brands: ["nestle", "italac", "piracanjuba"]`.
 
 > [!TIP]
 > Se uma ferramenta pedir `latitude`/`longitude` e você não souber as suas, peça à IA para chamar `ifood_addresses` antes. Seus endereços salvos já vêm com as coordenadas.
@@ -288,6 +297,8 @@ src/
   security/
     net.ts              lista de hosts do iFood permitidos, axios endurecido, validação de IDs, ocultação de segredos
     secure-file.ts      arquivo de tokens criptografado com AES-256-GCM (stdio)
+  search/
+    compare.ts          comparação de preços sobre a busca da aba Itens
   checkout/
     guard.ts            registro de carrinhos + regras de aprovação (itens, totais, PIN, uso único)
     approval-router.ts  página HTML /checkout/approve/:id
@@ -301,7 +312,7 @@ src/
     login-router.ts     páginas HTML do login OTP
     ifood-auth.ts       cliente HTTP do OTP do iFood
 scripts/check-secrets.sh  bloqueia .env, tokens e capturas no git (hook + CI)
-test/                   testes da trava e das ferramentas
+test/                   testes da trava, das ferramentas e da comparação de preços
 ```
 
 ## Segurança e aviso legal
