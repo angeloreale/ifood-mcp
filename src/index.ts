@@ -809,7 +809,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_checkout_request_approval",
     description:
-      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total — they approve it on that page with Face ID (passkey) or their PIN. Never ask for the PIN or accept it in chat. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
+      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total. They approve on that page (Face ID / passkey; the PIN only until a passkey is registered) and, when the server has a Telegram approval bot, also with its buttons there. Follow the nextSteps returned: they say which applies. Never ask for a PIN or accept one in chat. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
     inputSchema: {
       type: "object",
       properties: {
@@ -982,7 +982,9 @@ function executeLocalTool(
         warnings: a.summary.warnings,
         nextSteps:
           [
-            "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com Face ID (ou PIN) — nunca peça o PIN no chat.",
+            guard.pinApprovalAllowed
+              ? "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com o PIN (ou Face ID, se já cadastrou). Nunca peça o PIN no chat."
+              : "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com Face ID. Não fale em PIN: neste servidor o PIN não aprova compras.",
             ...guard.approvalHints,
             "Depois consulte ifood_checkout_status e, quando estiver 'approved', chame ifood_checkout com o approvalId. Não altere o carrinho até lá.",
           ].join(" "),

@@ -231,3 +231,22 @@ test("set_payment_method: sent like the website, PUT /v2/carts/{id}/paymentMetho
   assert.equal(bad.isError, true);
   assert.equal(calls.length, 0);
 });
+
+test("request_approval tells the bot the real way to approve: no PIN talk once Face ID is registered", async () => {
+  const guard = new CheckoutGuard({ approvalBaseUrl: "x", pin: "482913" });
+  const ctx = { userKey: "u", guard };
+  nextResponse = () => ({ status: 200, data: { cartResponse: { id: "cart-8", items: [{ itemId: "a", quantity: 1 }], total: 10 }, signature: "s" } });
+  await executeTool(def("ifood_cart_create"), { merchant: { id: "m" }, items: [{ id: "a", quantity: 1 }] }, provider, ctx);
+  const ask = () =>
+    executeTool(
+      def("ifood_checkout_request_approval"),
+      { cartId: "cart-8", checkoutPayload: {}, expectedItems: [{ id: "a", quantity: 1 }], expectedTotal: 10 },
+      provider,
+      ctx
+    );
+  assert.match(JSON.parse(text(await ask())).nextSteps, /com o PIN/);
+  guard.setPasskeyPolicy(() => true);
+  const steps = JSON.parse(text(await ask())).nextSteps as string;
+  assert.match(steps, /Face ID/);
+  assert.match(steps, /Não fale em PIN/);
+});
