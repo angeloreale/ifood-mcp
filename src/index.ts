@@ -780,7 +780,8 @@ export const toolDefinitions: McpToolDefinition[] = [
   },
   {
     name: "ifood_cart_set_payment_method",
-    description: "Set the payment method on an existing cart using payment method IDs from ifood_payment_methods.",
+    description:
+      "Set the payment method on an existing cart. Pass the id(s) from ifood_merchant_payment_methods (e.g. the one with method 'PIX') or ifood_payment_methods. Sent like the iFood website does: PUT /v2/carts/{cartId}/paymentMethod with [{ id }].",
     inputSchema: {
       type: "object",
       properties: {
@@ -794,10 +795,10 @@ export const toolDefinitions: McpToolDefinition[] = [
       required: ["cartId", "paymentMethods"],
     },
     method: "put",
-    pathTemplate: "/v1/carts/{cartId}/paymentMethod",
+    pathTemplate: "/v2/carts/{cartId}/paymentMethod",
     baseUrl: "main",
     pathParams: ["cartId"],
-    bodyUnwrap: "paymentMethods",
+    bodyUnwrap: "_paymentMethods",
     requiresAuth: true,
     requiresAccessKey: true,
     mutatesCart: true,
@@ -1097,6 +1098,16 @@ export async function executeTool(
       if (args.delivery) cartBody.delivery = args.delivery;
       if (args.account) cartBody.account = args.account;
       config.data = cartBody;
+    } else if (def.bodyUnwrap === "_paymentMethods") {
+      // The website sends [{ "id": "<payment method id>" }]; plain id strings get a 400.
+      const list = Array.isArray(args.paymentMethods) ? args.paymentMethods : [];
+      const ids = list
+        .map((v) => (typeof v === "string" ? v : v && typeof v === "object" ? (v as { id?: unknown }).id : undefined))
+        .filter((v): v is string => typeof v === "string" && /^[\w-]{8,64}$/.test(v));
+      if (!ids.length || ids.length !== list.length) {
+        return textResult("paymentMethods must be a non-empty list of payment method ids (from ifood_merchant_payment_methods).", true);
+      }
+      config.data = ids.map((id) => ({ id }));
     } else if (def.bodyUnwrap) {
       const raw = args[def.bodyUnwrap];
       if (raw !== undefined) config.data = raw;

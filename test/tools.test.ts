@@ -207,3 +207,27 @@ test("encrypted token file: 0600, not plaintext, wrong key ignored", async () =>
   assert.throws(() => new EncryptedJsonFile(path, "short"));
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("set_payment_method: sent like the website, PUT /v2/carts/{id}/paymentMethod with [{ id }]", async () => {
+  calls.length = 0;
+  nextResponse = () => ({ status: 200, data: { cartResponse: { id: "cart-9" }, signature: "s" } });
+  const r = await executeTool(
+    def("ifood_cart_set_payment_method"),
+    { cartId: "cart-9", paymentMethods: ["75354fd8-0000-4000-8000-00000000c0de"] },
+    provider
+  );
+  assert.equal(r.isError, undefined);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url ?? "", /\/v2\/carts\/cart-9\/paymentMethod$/);
+  assert.equal(calls[0].method, "put");
+  assert.deepEqual(calls[0].data, [{ id: "75354fd8-0000-4000-8000-00000000c0de" }]);
+
+  // objects are accepted too; junk is refused before any request
+  calls.length = 0;
+  await executeTool(def("ifood_cart_set_payment_method"), { cartId: "cart-9", paymentMethods: [{ id: "abcdef12-3456" }] }, provider);
+  assert.deepEqual(calls[0].data, [{ id: "abcdef12-3456" }]);
+  calls.length = 0;
+  const bad = await executeTool(def("ifood_cart_set_payment_method"), { cartId: "cart-9", paymentMethods: ["../x"] }, provider);
+  assert.equal(bad.isError, true);
+  assert.equal(calls.length, 0);
+});
