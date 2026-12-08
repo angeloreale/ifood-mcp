@@ -14,9 +14,12 @@
  *   - error messages live in the server-side flow, never in the URL;
  *   - the "paste tokens" fallback is off unless ENABLE_TOKEN_PASTE=1, and pasted
  *     tokens are verified with iFood before being trusted.
+ *   - "Entrar com o meu Chrome" (POST /login/chrome) only exists in Chrome mode on a
+ *     localhost server, only answers direct requests from this machine (no proxy
+ *     headers, same-origin form), and its tokens are verified with iFood too.
  */
 
-import express, { Router, type Response } from "express";
+import express, { Router, type Request, type Response } from "express";
 
 import type { iFoodOAuthProvider } from "./provider.js";
 import type { PendingAuthFlow } from "./store.js";
@@ -33,6 +36,8 @@ import { alertBox, escapeHtml, page } from "./ui.js";
 import { ALLOWED_ACCOUNT_IDS, isAccountAllowed, noStore, rateLimits } from "./security.js";
 import { checkCustomerMe } from "../index.js";
 import { redactSecretString } from "../security/net.js";
+import { browserTransportFromEnv } from "../security/browser-transport.js";
+import { browserSessionMessage, readBrowserSession, type IfoodCookieSource } from "../security/browser-session.js";
 
 const MAX_OTP_SENDS_PER_FLOW = 3;
 const MAX_VERIFY_ATTEMPTS_PER_FLOW = 5;
@@ -64,7 +69,47 @@ const expiredPage = () =>
 const tooManyPage = (extra = "Reconecte seu cliente MCP para começar de novo.") =>
   page(`<h1>Muitas tentativas</h1><p class="sub">${escapeHtml(extra)}</p>`);
 
-export function createLoginRouter(provider: iFoodOAuthProvider): Router {
+export type LoginRouterOptions = {
+  /** Show "Entrar com o meu Chrome": only for IFOOD_TRANSPORT=browser on a localhost server. */
+  chromeLogin?: boolean;
+  /** Where the Chrome login reads the iFood cookies from (tests). */
+  cookieSource?: () => IfoodCookieSource;
+};
+
+const LOOPBACK_ADDR = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function hostnameOf(hostHeader: string): string {
+  return hostHeader.startsWith("[") ? hostHeader.slice(0, hostHeader.indexOf("]") + 1) : hostHeader.split(":")[0];
+}
+
+/**
+ * The Chrome login hands over the session of whoever is logged in on this PC's
+ * Chrome, so it only answers a person sitting at this PC: a direct connection
+ * from loopback, addressed to localhost, with no proxy in between, posted by our
+ * own page (not another site).
+ */
+export function isDirectLocalRequest(req: Request): boolean {
+  if (!LOOPBACK_ADDR.has(req.socket.remoteAddress ?? "")) return false;
+  const h = req.headers;
+  if (h["x-forwarded-for"] || h["forwarded"] || h["x-real-ip"] || h["x-forwarded-host"]) return false;
+  if (!LOOPBACK_NAMES.has(hostnameOf(String(h.host ?? "")).toLowerCase())) return false;
+  const site = h["sec-fetch-site"];
+  if (site !== undefined && site !== "same-origin") return false;
+  const origin = h.origin;
+  if (origin !== undefined) {
+    try {
+      if (!LOOPBACK_NAMES.has(new URL(String(origin)).hostname.toLowerCase())) return false;
+    } catch {
+      return false; // includes Origin: null (sandboxed frames, file:// pages)
+    }
+  }
+  return true;
+}
+
+export function createLoginRouter(provider: iFoodOAuthProvider, opts: LoginRouterOptions = {}): Router {
+  const chromeLogin = opts.chromeLogin === true;
+  const cookieSource = opts.cookieSource ?? (() => browserTransportFromEnv());
   const router = Router();
   const form = express.urlencoded({ extended: false, limit: "16kb" });
 
@@ -145,6 +190,20 @@ export function createLoginRouter(provider: iFoodOAuthProvider): Router {
         }. Só continue se foi você quem iniciou esta conexão.</p>
 
         ${err ? alertBox("error", err) : ""}
+
+        ${
+          chromeLogin
+            ? `<form method="post" action="/login/chrome" novalidate>
+          <input type="hidden" name="authFlow" value="${escapeHtml(flow.flowId)}"/>
+          <button class="btn" type="submit">
+            <span class="spinner"></span>
+            <span>Entrar com o meu Chrome</span>
+          </button>
+          <p class="field-hint">Usa a conta que já está logada no iFood do seu Chrome, aqui no PC. Nada é copiado nem colado, e os tokens não saem deste computador.</p>
+        </form>
+        <p class="sub">Ou entre com um código:</p>`
+            : ""
+        }
 
         <form method="post" action="/login/start" novalidate>
           <input type="hidden" name="authFlow" value="${escapeHtml(flow.flowId)}"/>
@@ -447,12 +506,13 @@ export function createLoginRouter(provider: iFoodOAuthProvider): Router {
     authFlow: string,
     flow: PendingAuthFlow,
     sub: string,
-    tokens: { accessToken: string; refreshToken: string; accountId: string }
+    tokens: { accessToken: string; refreshToken: string; accountId: string },
+    ids: { deviceId?: string; sessionId?: string } = {}
   ) {
     provider.userTokens.set(sub, {
       ...tokens,
-      deviceId: flow.deviceId,
-      sessionId: flow.sessionId,
+      deviceId: ids.deviceId || flow.deviceId,
+      sessionId: ids.sessionId || flow.sessionId,
     });
 
     const ac = provider.codes.create({
@@ -492,6 +552,68 @@ export function createLoginRouter(provider: iFoodOAuthProvider): Router {
       return;
     }
     finishLogin(res, authFlow, flow, sub, { accessToken, refreshToken, accountId });
+  }
+
+  /* ---------------- "Entrar com o meu Chrome" (Chrome mode, localhost only) ---------------- */
+
+  if (chromeLogin) {
+    router.post("/login/chrome", rateLimits.loginVerify, form, async (req, res) => {
+      if (!isDirectLocalRequest(req)) {
+        console.warn("[security] chrome login refused: not a direct request from this PC");
+        res.status(403).send(page(`<h1>Não permitido</h1><p class="sub">Entrar com o Chrome só funciona no próprio PC do servidor, pelo endereço localhost.</p>`));
+        return;
+      }
+      const { authFlow } = req.body ?? {};
+      if (typeof authFlow !== "string") {
+        res.status(400).send(expiredPage());
+        return;
+      }
+      const flow = provider.pending.get(authFlow);
+      if (!flow) {
+        res.status(400).send(expiredPage());
+        return;
+      }
+      if (!countAttempt(authFlow, flow, "verifyAttempts", MAX_VERIFY_ATTEMPTS_PER_FLOW)) {
+        res.status(429).send(tooManyPage());
+        return;
+      }
+
+      const r = await readBrowserSession(cookieSource());
+      if (!r.ok) {
+        if (r.reason === "not-allowed" && r.accountId) {
+          rejectAccount(res, authFlow, r.accountId);
+          return;
+        }
+        backWithError(res, authFlow, browserSessionMessage(r));
+        return;
+      }
+      const s = r.session;
+      // The cookie is only a claim until iFood accepts the token.
+      const check = await checkCustomerMe(s.accessToken, {
+        accountId: s.accountId,
+        deviceId: s.deviceId || flow.deviceId,
+        sessionId: s.sessionId || flow.sessionId,
+      });
+      if (!check.ok) {
+        backWithError(
+          res,
+          authFlow,
+          check.cloudflare
+            ? "O iFood pediu a verificação de segurança (Cloudflare). Resolva na aba do iFood no Chrome e clique de novo."
+            : `O iFood recusou o login do Chrome (HTTP ${check.status ?? "sem resposta"}). Entre de novo em www.ifood.com.br no Chrome e tente outra vez.`
+        );
+        return;
+      }
+      console.log(`[audit] chrome_login account=${s.accountId.slice(0, 8)}`);
+      finishLogin(
+        res,
+        authFlow,
+        flow,
+        s.accountId,
+        { accessToken: s.accessToken, refreshToken: s.refreshToken, accountId: s.accountId },
+        { deviceId: s.deviceId, sessionId: s.sessionId }
+      );
+    });
   }
 
   /* ---------------- fallback: paste tokens (advanced, opt-in) ---------------- */
