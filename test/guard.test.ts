@@ -263,3 +263,20 @@ test("helpers", () => {
   assert.equal(extractItems({ bag: { items: [{ name: "X", quantity: 1 }] } })?.[0].name, "X");
   assert.equal(extractItems({ foo: 1 }), undefined);
 });
+
+test("iFood's wrapped reply { cartResponse, signature }: cart is found and cartRequest is the cart itself", () => {
+  const wrapped = { cartResponse: cartResponse(), signature: "sig-from-ifood" };
+  const g = setup(wrapped);
+  const a = g.requestApproval(USER, { cartId: "cart-1", checkoutPayload: payload(), expectedItems, expectedTotal: 62.9 });
+  assert.equal(a.status, "pending");
+  assert.equal(a.summary.itemsSource, "ifood-cart");
+  assert.deepEqual(JSON.parse(a.payload.cartRequest as string), cartResponse());
+
+  // an update in the same wrapped shape becomes the latest snapshot
+  g.cartWillChange(USER, "cart-1");
+  g.recordCartUpdate(USER, "cart-1", { cartResponse: cartResponse({ total: { value: 70 } }), signature: "s2" });
+  assert.throws(
+    () => g.requestApproval(USER, { cartId: "cart-1", checkoutPayload: payload(), expectedItems, expectedTotal: 62.9 }),
+    /não é R\$/
+  );
+});
