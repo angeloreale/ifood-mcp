@@ -5,7 +5,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-blue.svg)](https://www.typescriptlang.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%2BOAuth-purple.svg)](https://modelcontextprotocol.io/)
 
-Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) **não oficial** para o [iFood](https://www.ifood.com.br). Com ele, qualquer assistente de IA compatível com MCP pode buscar restaurantes e comida, montar o carrinho e preparar pedidos. **Nenhuma compra é feita sem a sua aprovação com PIN.**
+Servidor [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) **não oficial** para o [iFood](https://www.ifood.com.br). Com ele, qualquer assistente de IA compatível com MCP pode buscar restaurantes e comida, montar o carrinho e preparar pedidos. **Nenhuma compra é feita sem a sua aprovação, com Face ID (passkey) ou PIN.**
 
 > Sem vínculo com o iFood. Usa a API web pública do app de consumidor, para uso pessoal.
 
@@ -19,7 +19,7 @@ Este servidor dá aos assistentes de IA (Claude Code, Claude Desktop, Cursor, Co
 - 🛒 Montar o carrinho com itens, forma de entrega e pagamento
 - 💳 Listar suas formas de pagamento e endereços salvos
 - 📦 Listar pedidos anteriores, acompanhar pedidos em andamento, ver detalhes e pedir de novo
-- ✅ Preparar uma compra que **só você aprova**, com PIN numa página de aprovação. A IA nunca paga sozinha.
+- ✅ Preparar uma compra que **só você aprova**, com Face ID (passkey) ou PIN numa página de aprovação. A IA nunca paga sozinha.
 - 🎁 Ver cartões de fidelidade, benefícios da carteira e cupons
 - 📍 Explorar a home, as categorias e as páginas de navegação
 
@@ -64,7 +64,8 @@ sed -i "s/^MCP_JWT_SECRET=.*/MCP_JWT_SECRET=$(openssl rand -hex 32)/" .env
 # Depois edite o .env:
 #   PORT=3001 e PUBLIC_URL=http://localhost:3001
 #   ALLOWED_IFOOD_ACCOUNT_IDS=<id da sua conta iFood>   (veja abaixo)
-#   CHECKOUT_APPROVAL_PIN=<um PIN que só você sabe>      (habilita compras aprovadas)
+# Depois, para habilitar compras aprovadas, guarde o PIN como hash:
+#   npm run pin:set
 
 # Roda com recarga automática
 npm run dev
@@ -144,7 +145,7 @@ Pegue suas credenciais do iFood no DevTools do navegador:
 cp .env.example .env && chmod 600 .env
 # preencha IFOOD_ACCESS_TOKEN, IFOOD_REFRESH_TOKEN, IFOOD_ACCOUNT_ID, IFOOD_DEVICE_ID, IFOOD_SESSION_ID
 # opcional: IFOOD_TOKEN_ENCRYPTION_KEY=$(openssl rand -hex 32) para guardar os tokens renovados (criptografados) entre reinícios
-# opcional: CHECKOUT_APPROVAL_PIN para habilitar compras. A aprovação fica em http://127.0.0.1:3939/checkout/approve/<id>
+# opcional: npm run pin:set para habilitar compras. A aprovação fica em http://127.0.0.1:3939/checkout/approve/<id>
 ```
 
 ##### Claude Desktop
@@ -243,12 +244,47 @@ bot: ifood_checkout_request_approval { cartId, expectedItems, expectedTotal, che
                            total do carrinho == valor do pagamento == expectedTotal, ≤ CHECKOUT_MAX_TOTAL_BRL
        → approvalUrl
 bot → você: "Pedido pronto: 2× Whopper, 1× Coca, R$ 62,90. Aprove aqui: <approvalUrl>"
-você: abre o link, confere o resumo gerado pelo servidor e digita seu PIN
+você: abre o link, confere o resumo gerado pelo servidor e aprova com Face ID (ou PIN, se ainda não cadastrou passkey)
 bot: ifood_checkout_status → "approved" → ifood_checkout { approvalId }
 bot: ifood_active_orders / ifood_order_detail para acompanhar a entrega
 ```
 
-O bot nunca vê o PIN e não consegue alterar o que você aprovou, porque o servidor envia a compra congelada. Ele também não consegue reaproveitar uma aprovação, e qualquer mudança no carrinho depois do pedido de aprovação a cancela. Uma aprovação pendente expira em 15 min, e uma aprovação já dada expira em 10 min. Sem `CHECKOUT_APPROVAL_PIN`, a compra fica desativada.
+O bot nunca vê o PIN e não consegue alterar o que você aprovou, porque o servidor envia a compra congelada. Ele também não consegue reaproveitar uma aprovação, e qualquer mudança no carrinho depois do pedido de aprovação a cancela. Uma aprovação pendente expira em 15 min, e uma aprovação já dada expira em 10 min. Sem PIN configurado (`npm run pin:set`), a compra fica desativada.
+
+### Aprovar pelo celular com Face ID (Tailscale)
+
+Para aprovar do iPhone, de onde você conversa com o bot (Telegram etc.), sem expor nada na internet:
+
+1. Instale o [Tailscale](https://tailscale.com) no PC e no iPhone, na mesma conta. Ative os certificados HTTPS no painel do Tailscale (DNS → HTTPS Certificates).
+2. Exponha **só** a porta das páginas de aprovação, dentro da sua rede Tailscale:
+   ```bash
+   sudo tailscale serve --bg --https=443 http://127.0.0.1:3939
+   ```
+   Use `serve`, nunca `funnel`: o `funnel` publica na internet.
+3. No `.env`: `APPROVAL_PUBLIC_URL=https://<seu-pc>.<seu-tailnet>.ts.net`. Reinicie o servidor. Com isso, as páginas de aprovação passam a rodar num servidor separado (127.0.0.1:3939). O MCP e o login continuam só em localhost.
+4. No iPhone, com o Tailscale ligado, abra `https://<seu-pc>.<seu-tailnet>.ts.net/checkout/passkeys`, digite o PIN uma última vez e cadastre o Face ID.
+
+Depois do cadastro:
+- **Só a passkey aprova compras.** O PIN não aprova mais nada e também não cadastra outro aparelho. Para cadastrar outro aparelho, é preciso confirmar com Face ID de um aparelho já cadastrado.
+- Cada Face ID vale para uma aprovação só, uma vez, e só no endereço cadastrado.
+- A passkey fica nas Senhas do iPhone (Chaves do iCloud). Perdeu o aparelho? Pare o servidor, apague `~/.ifood-mcp/passkeys.json` e cadastre de novo com o PIN.
+- Dica: no app do Tailscale, ative o *VPN On Demand* para o link abrir sem você precisar ligar a VPN.
+
+### Aprovar pelo Telegram (sem Tailscale e sem expor nada)
+
+O servidor pode ter um bot de Telegram **só dele**, que manda cada pedido para você com os botões **Aprovar** e **Recusar**. Ele busca as mensagens no Telegram (long polling), então nenhuma porta fica aberta na internet.
+
+1. No [@BotFather](https://t.me/BotFather), crie um bot novo (`/newbot`). Use um bot **só para aprovações**, não o do seu assistente.
+2. Coloque o token no `.env` com um editor (não cole o token no chat com a IA): `TELEGRAM_APPROVAL_BOT_TOKEN=...`. Reinicie.
+3. Mande `/start` para o bot. Ele responde com o seu ID. Coloque `TELEGRAM_APPROVAL_USER_IDS=<seu id>` no `.env` e reinicie.
+
+Como funciona:
+- O resumo (loja, itens, total, endereço, pagamento) é montado pelo servidor a partir do carrinho do iFood, não pelo texto da IA.
+- Aprovar leva dois toques: **Aprovar** → **Sim, aprovar R$ X**.
+- Só valem toques da conta de Telegram na lista, numa conversa privada com o bot. A IA, nem o bot dela, consegue apertar esses botões.
+- Se você aprovar pela página com Face ID, a mensagem no Telegram é atualizada.
+
+Nível de segurança: quem tiver acesso à sua conta do Telegram (celular desbloqueado, Telegram Web esquecido aberto) consegue aprovar. Proteja o Telegram com código de acesso e verificação em duas etapas, e use `CHECKOUT_MAX_TOTAL_BRL`. Se quiser que só o Face ID aprove, use `TELEGRAM_APPROVAL_MODE=notify`: o Telegram passa a só avisar, com o link da página.
 
 ## Exemplos de pedidos
 
@@ -326,8 +362,12 @@ src/
     compare.ts          comparação de preços sobre a busca da aba Itens
   checkout/
     guard.ts            registro de carrinhos + regras de aprovação (itens, totais, PIN, uso único)
-    approval-router.ts  página HTML /checkout/approve/:id
-    approval-server.ts  página de aprovação local (127.0.0.1) para o modo stdio
+    approval-router.ts  páginas /checkout/approve/:id e /checkout/passkeys
+    approval-server.ts  servidor só das páginas de aprovação (127.0.0.1), configuração por env
+    passkeys.ts         passkeys (WebAuthn): cadastro, aprovação com Face ID, arquivo de chaves
+    passkey-script.ts   script do navegador para o Face ID (liberado no CSP por hash)
+    pin.ts              PIN guardado como hash scrypt (CHECKOUT_APPROVAL_PIN_HASH)
+    telegram-approver.ts  bot de aprovação no Telegram (botões, long polling, só IDs permitidos)
   http/
     security.ts         cabeçalhos/CSP, rate limits, contas permitidas, regra de redirecionamento
     ui.ts               HTML compartilhado (escape, layout)
@@ -357,7 +397,7 @@ test/                   testes da trava, das ferramentas e da comparação de pr
 - 🧾 O login colando tokens fica desligado por padrão (para ligar, use `ENABLE_TOKEN_PASTE=1`). Os tokens colados são conferidos com o iFood antes de serem aceitos.
 
 **Seu dinheiro**
-- 💳 Compras exigem o seu PIN na página de aprovação (veja *Como funciona uma compra* acima). Você também pode definir um teto por pedido em `CHECKOUT_MAX_TOTAL_BRL`.
+- 💳 Compras exigem Face ID (passkey) ou, antes do cadastro, o seu PIN na página de aprovação (veja *Como funciona uma compra* acima). Você também pode definir um teto por pedido em `CHECKOUT_MAX_TOTAL_BRL`.
 - 🤖 Rode o servidor num lugar onde os seus bots **não consigam ler** o `.env` nem a memória do processo, como outro container ou outro usuário do sistema. Um bot com acesso de shell aos mesmos arquivos consegue ler o PIN e os tokens, e aí nenhuma página de aprovação te protege.
 
 **Seus dados**

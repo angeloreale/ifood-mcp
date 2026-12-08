@@ -90,6 +90,7 @@ export function securityHeaders(opts: { https: boolean }): RequestHandler {
   const csp = [
     "default-src 'none'",
     `script-src ${SCRIPT_CSP_HASH}`,
+    "connect-src 'self'",
     "style-src 'unsafe-inline'",
     "img-src 'self' data:",
     "base-uri 'none'",
@@ -112,6 +113,22 @@ export function securityHeaders(opts: { https: boolean }): RequestHandler {
 export const noStore: RequestHandler = (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Pragma", "no-cache");
+  next();
+};
+
+/**
+ * Refuse state-changing requests that a browser marks as coming from another
+ * site (Fetch Metadata). Browsers without the header are let through: the
+ * pages also need a PIN or a passkey bound to this origin.
+ */
+export const sameOriginOnly: RequestHandler = (req, res, next) => {
+  if (req.method === "GET" || req.method === "HEAD") return next();
+  const site = req.header("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") {
+    console.error(`[security] blocked cross-site ${req.method} ${req.path} (sec-fetch-site=${site})`);
+    res.status(403).send("cross-site request refused");
+    return;
+  }
   next();
 };
 
@@ -144,6 +161,14 @@ export const rateLimits = {
   loginVerify: limiter({ windowMs: 15 * MIN, limit: 15, handler: htmlTooMany }),
   /** Typing the checkout approval PIN. */
   approvalPost: limiter({ windowMs: 15 * MIN, limit: 10, handler: htmlTooMany }),
+  /** Passkey ceremonies (JSON): options + verify per attempt. */
+  passkey: limiter({
+    windowMs: 15 * MIN,
+    limit: 40,
+    handler: (_req, res) => {
+      res.status(429).json({ error: "Muitas tentativas. Aguarde alguns minutos." });
+    },
+  }),
   /** MCP calls, per authenticated user (falls back to IP). */
   mcp: limiter({
     windowMs: MIN,

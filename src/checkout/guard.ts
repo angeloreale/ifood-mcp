@@ -16,13 +16,17 @@
  *            - the total is under CHECKOUT_MAX_TOTAL_BRL (if set),
  *          then freezes the payload and returns an approval link.
  *   3. The human opens the link, reviews the server-rendered summary and
- *      approves with CHECKOUT_APPROVAL_PIN (which the bot never sees).
+ *      approves it with a passkey (Face ID / Touch ID) or, until the first
+ *      passkey is registered, with the approval PIN. The bot never sees either.
+ *      Once a passkey exists, PIN approval is refused.
  *   4. ifood_checkout { approvalId }
  *        → sends exactly the frozen payload, once. Any cart change after the
  *          approval request invalidates it.
  */
 
-import { createHash, randomBytes, timingSafeEqual } from "crypto";
+import { randomBytes } from "crypto";
+
+import { pinVerifierFromEnv, verifierFromPlain, type PinVerifier } from "./pin.js";
 
 /* --------------------------------- types --------------------------------- */
 
@@ -79,7 +83,14 @@ export type Approval = {
   decidedAt?: number;
   pinFailures: number;
   result?: string;
+  /** How it was decided: pin, passkey, telegram, web-reject, telegram-reject… */
+  decidedBy?: string;
 };
+
+export type ApprovalMethod = "pin" | "passkey" | "telegram";
+
+/** Emitted so other approval channels (Telegram) can follow what happens. */
+export type ApprovalEvent = { type: "requested" | "decided"; approval: Approval };
 
 type CartRecord = {
   cartId: string;
@@ -97,8 +108,10 @@ type CartRecord = {
 export type GuardConfig = {
   /** Base URL used to build approval links, e.g. https://mcp.example.com */
   approvalBaseUrl: string;
-  /** Human approval PIN. When missing, checkout is disabled entirely. */
+  /** Human approval PIN (plain; tests and legacy config). */
   pin?: string;
+  /** Human approval PIN verifier (from CHECKOUT_APPROVAL_PIN_HASH). Takes precedence over pin. */
+  pinVerifier?: PinVerifier;
   /** Optional hard ceiling for a single order, in BRL. */
   maxTotalBRL?: number;
   pendingTtlSec?: number;
@@ -113,7 +126,6 @@ export const ALLOWED_PAYLOAD_KEYS = ["paymentSources", "signature", "cartRequest
 /* ------------------------------ small helpers ----------------------------- */
 
 const now = () => Math.floor(Date.now() / 1000);
-const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest();
 
 /** Deterministic JSON (sorted keys) for equality checks. */
 export function canonicalJson(v: unknown): string {
@@ -348,18 +360,58 @@ const GLOBAL_PIN_WINDOW_SEC = 3600;
 export class CheckoutGuard {
   private carts = new Map<string, CartRecord>(); // key: userKey|cartId
   private approvals = new Map<string, Approval>();
-  private pinHash?: Buffer;
+  private verifyPin?: PinVerifier;
   private pinFailures: number[] = [];
+  private passkeyRequired: () => boolean = () => false;
+  private listeners: ((e: ApprovalEvent) => void)[] = [];
+  /** Extra instructions for the bot about where the human approves (set by the channels). */
+  approvalHints: string[] = [];
 
   constructor(private readonly cfg: GuardConfig) {
-    if (cfg.pin !== undefined) {
-      if (cfg.pin.length < 6) throw new Error("CHECKOUT_APPROVAL_PIN must be at least 6 characters");
-      this.pinHash = sha256(cfg.pin);
-    }
+    if (cfg.pinVerifier) this.verifyPin = cfg.pinVerifier;
+    else if (cfg.pin !== undefined) this.verifyPin = verifierFromPlain(cfg.pin);
   }
 
   get enabled(): boolean {
-    return !!this.pinHash;
+    return !!this.verifyPin;
+  }
+
+  onEvent(fn: (e: ApprovalEvent) => void): void {
+    this.listeners.push(fn);
+  }
+
+  private emit(e: ApprovalEvent): void {
+    for (const l of this.listeners) {
+      try {
+        l(e);
+      } catch (err) {
+        console.error(`[ifood-mcp] approval listener failed: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  /** When the callback returns true (a passkey is registered), approving with the PIN is refused. */
+  setPasskeyPolicy(required: () => boolean): void {
+    this.passkeyRequired = required;
+  }
+
+  get pinApprovalAllowed(): boolean {
+    return this.enabled && !this.passkeyRequired();
+  }
+
+  /**
+   * Check the owner PIN outside an approval (registering the first passkey).
+   * Shares the global lockout with approvals. Returns null when correct.
+   */
+  checkOwnerPin(pin: string): string | null {
+    if (!this.verifyPin) return "Checkout está desativado (PIN não configurado).";
+    if (this.pinLocked()) return "Muitas tentativas de PIN erradas. Bloqueado por 1 hora.";
+    if (!this.verifyPin(pin)) {
+      this.pinFailures.push(now());
+      console.error("[audit] owner_pin_failed");
+      return "PIN incorreto.";
+    }
+    return null;
   }
 
   approvalUrl(id: string): string {
@@ -439,7 +491,7 @@ export class CheckoutGuard {
   ): Approval {
     if (!this.enabled) {
       throw new GuardError(
-        "Checkout está desativado: o dono do servidor precisa definir CHECKOUT_APPROVAL_PIN para habilitar compras com aprovação humana."
+        "Checkout está desativado: o dono do servidor precisa configurar o PIN de aprovação (npm run pin:set) para habilitar compras com aprovação humana."
       );
     }
     const cartId = str(input.cartId);
@@ -620,6 +672,7 @@ export class CheckoutGuard {
       pinFailures: 0,
     };
     this.approvals.set(approval.id, approval);
+    queueMicrotask(() => this.emit({ type: "requested", approval }));
     console.error(
       `[audit] approval_requested id=${approval.id} user=${userKey.slice(0, 8)} cart=${cartId} total=${expectedTotal.toFixed(2)}`
     );
@@ -655,44 +708,74 @@ export class CheckoutGuard {
     return this.pinFailures.length >= GLOBAL_PIN_FAILS;
   }
 
-  /** Returns null on success, or an error message for the approval page. */
+  /** Approve with the PIN. Returns null on success, or an error message for the approval page. */
   approve(id: string, pin: string): string | null {
     const a = this.get(id);
     if (!a) return "Aprovação não encontrada.";
     if (a.status !== "pending") return `Esta aprovação não está mais pendente (status: ${a.status}).`;
+    if (this.passkeyRequired()) {
+      console.error(`[audit] approval_pin_refused_passkey_required id=${a.id}`);
+      return "Este servidor só aceita aprovação com passkey (Face ID). O PIN não aprova compras.";
+    }
     if (this.pinLocked()) return "Muitas tentativas de PIN erradas. Aprovações bloqueadas por 1 hora.";
-    if (!this.pinHash || !timingSafeEqual(sha256(pin), this.pinHash)) {
+    if (!this.verifyPin || !this.verifyPin(pin)) {
       a.pinFailures++;
       this.pinFailures.push(now());
       console.error(`[audit] approval_pin_failed id=${a.id} attempts=${a.pinFailures}`);
       if (a.pinFailures >= PIN_FAILS_PER_APPROVAL) {
         a.status = "rejected";
         a.reason = "PIN incorreto muitas vezes";
+        a.decidedBy = "pin-lockout";
+        this.emit({ type: "decided", approval: a });
         return "PIN incorreto muitas vezes. Esta aprovação foi cancelada.";
       }
       return "PIN incorreto.";
     }
+    return this.finishApproval(a, "pin");
+  }
+
+  /**
+   * Approve after the caller verified the human out of band: a passkey assertion
+   * bound to this approval id, or a tap from the owner's Telegram account.
+   * Returns null on success.
+   */
+  approveVerified(id: string, method: Exclude<ApprovalMethod, "pin">): string | null {
+    const a = this.get(id);
+    if (!a) return "Aprovação não encontrada.";
+    if (a.status !== "pending") return `Esta aprovação não está mais pendente (status: ${a.status}).`;
+    if (!this.enabled) return "Checkout está desativado (PIN não configurado).";
+    return this.finishApproval(a, method);
+  }
+
+  private finishApproval(a: Approval, method: ApprovalMethod): string | null {
     const rec = this.carts.get(this.key(a.userKey, a.cartId));
     if (!rec || rec.version !== a.cartVersion) {
       a.status = "invalidated";
       a.reason = "o carrinho foi alterado";
+      this.emit({ type: "decided", approval: a });
       return "O carrinho foi alterado depois deste pedido. Peça ao bot uma nova aprovação.";
     }
     a.status = "approved";
+    a.decidedBy = method;
     a.decidedAt = now();
     a.expiresAt = now() + (this.cfg.approvedTtlSec ?? 10 * 60);
-    console.error(`[audit] approval_approved id=${a.id} cart=${a.cartId} total=${a.summary.expectedTotal.toFixed(2)}`);
+    console.error(
+      `[audit] approval_approved id=${a.id} method=${method} cart=${a.cartId} total=${a.summary.expectedTotal.toFixed(2)}`
+    );
+    this.emit({ type: "decided", approval: a });
     return null;
   }
 
-  reject(id: string): string | null {
+  reject(id: string, by = "web"): string | null {
     const a = this.get(id);
     if (!a) return "Aprovação não encontrada.";
     if (a.status !== "pending" && a.status !== "approved") return `Esta aprovação já está ${a.status}.`;
     a.status = "rejected";
     a.reason = "recusada pelo usuário";
+    a.decidedBy = `${by}-reject`;
     a.decidedAt = now();
-    console.error(`[audit] approval_rejected id=${a.id}`);
+    console.error(`[audit] approval_rejected id=${a.id} by=${by}`);
+    this.emit({ type: "decided", approval: a });
     return null;
   }
 
@@ -700,7 +783,7 @@ export class CheckoutGuard {
 
   /** Atomically consume an approved approval. Throws GuardError if not usable. */
   consume(userKey: string, id: unknown): { cartId: string; payload: Record<string, unknown>; approval: Approval } {
-    if (!this.enabled) throw new GuardError("Checkout está desativado (CHECKOUT_APPROVAL_PIN não configurado).");
+    if (!this.enabled) throw new GuardError("Checkout está desativado (PIN de aprovação não configurado).");
     const approvalId = str(id);
     if (!approvalId) throw new GuardError("approvalId é obrigatório. Use ifood_checkout_request_approval primeiro.");
     const a = this.getForUser(userKey, approvalId);
@@ -763,9 +846,9 @@ export class CheckoutGuard {
   }
 }
 
-/** Build a guard from CHECKOUT_APPROVAL_PIN / CHECKOUT_MAX_TOTAL_BRL. */
+/** Build a guard from CHECKOUT_APPROVAL_PIN_HASH (or legacy CHECKOUT_APPROVAL_PIN) / CHECKOUT_MAX_TOTAL_BRL. */
 export function guardFromEnv(approvalBaseUrl: string): CheckoutGuard {
-  const pin = process.env.CHECKOUT_APPROVAL_PIN?.trim() || undefined;
+  const pinVerifier = pinVerifierFromEnv();
   const maxRaw = process.env.CHECKOUT_MAX_TOTAL_BRL?.trim();
   let maxTotalBRL: number | undefined;
   if (maxRaw) {
@@ -774,5 +857,5 @@ export function guardFromEnv(approvalBaseUrl: string): CheckoutGuard {
       throw new Error("CHECKOUT_MAX_TOTAL_BRL must be a positive number, e.g. 250 or 250.00");
     }
   }
-  return new CheckoutGuard({ approvalBaseUrl, pin, maxTotalBRL });
+  return new CheckoutGuard({ approvalBaseUrl, pinVerifier, maxTotalBRL });
 }
