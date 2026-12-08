@@ -185,7 +185,9 @@ const post = (flowId: string, headers: Record<string, string> = {}) =>
   fetch(`${on.base}/login/chrome`, {
     method: "POST",
     redirect: "manual",
-    headers: { "content-type": "application/x-www-form-urlencoded", ...headers },
+    // What a browser sends for our login form: our pages use Referrer-Policy: no-referrer,
+    // so the form is posted with Origin: null, and Sec-Fetch-Site says it came from our page.
+    headers: { "content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "same-origin", origin: "null", ...headers },
     body: new URLSearchParams({ authFlow: flowId }).toString(),
   });
 
@@ -202,7 +204,7 @@ test("Chrome login: verified with iFood, session saved with Chrome's ids, code s
   customersMeStatus = 200;
   ifoodCalls.length = 0;
   const f = newFlow();
-  const r = await post(f.flowId, { "sec-fetch-site": "same-origin", origin: on.base });
+  const r = await post(f.flowId);
   assert.equal(r.status, 302);
   const loc = new URL(r.headers.get("location") ?? "");
   assert.equal(loc.origin + loc.pathname, "http://localhost:7777/callback");
@@ -215,14 +217,21 @@ test("Chrome login: verified with iFood, session saved with Chrome's ids, code s
   assert.equal(provider.pending.get(f.flowId), undefined);
 });
 
-test("Chrome login refused through a proxy, from another site, or from a sandboxed page", async () => {
+test("Chrome login also works when the browser sends the page's own Origin", async () => {
+  chrome = fakeChrome([jar(OWNER)]);
+  const r = await post(newFlow().flowId, { origin: "http://localhost:3000" });
+  assert.equal(r.status, 302);
+});
+
+test("Chrome login refused through a proxy, from another site, or without the browser's same-origin mark", async () => {
   chrome = fakeChrome([jar(OWNER)]);
   for (const h of [
     { "x-forwarded-for": "100.64.0.5" },
     { forwarded: "for=100.64.0.5" },
     { "sec-fetch-site": "cross-site" },
+    { "sec-fetch-site": "none" },
+    { "sec-fetch-site": "" },
     { origin: "https://evil.example" },
-    { origin: "null" },
   ]) {
     const f = newFlow();
     const r = await post(f.flowId, h);

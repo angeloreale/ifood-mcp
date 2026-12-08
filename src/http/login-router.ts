@@ -87,24 +87,29 @@ function hostnameOf(hostHeader: string): string {
  * The Chrome login hands over the session of whoever is logged in on this PC's
  * Chrome, so it only answers a person sitting at this PC: a direct connection
  * from loopback, addressed to localhost, with no proxy in between, posted by our
- * own page (not another site).
+ * own page in a browser.
+ *
+ * "Our own page" is proven by Sec-Fetch-Site: same-origin, which browsers set
+ * themselves and pages cannot forge. Origin can't be used alone: our pages send
+ * Referrer-Policy: no-referrer, so the browser posts the form with Origin: null.
+ *
+ * Returns the reason it was refused, or null when the request is fine.
  */
-export function isDirectLocalRequest(req: Request): boolean {
-  if (!LOOPBACK_ADDR.has(req.socket.remoteAddress ?? "")) return false;
+export function directLocalRefusal(req: Request): string | null {
+  if (!LOOPBACK_ADDR.has(req.socket.remoteAddress ?? "")) return "not from loopback";
   const h = req.headers;
-  if (h["x-forwarded-for"] || h["forwarded"] || h["x-real-ip"] || h["x-forwarded-host"]) return false;
-  if (!LOOPBACK_NAMES.has(hostnameOf(String(h.host ?? "")).toLowerCase())) return false;
-  const site = h["sec-fetch-site"];
-  if (site !== undefined && site !== "same-origin") return false;
+  if (h["x-forwarded-for"] || h["forwarded"] || h["x-real-ip"] || h["x-forwarded-host"]) return "came through a proxy";
+  if (!LOOPBACK_NAMES.has(hostnameOf(String(h.host ?? "")).toLowerCase())) return "Host is not localhost";
+  if (h["sec-fetch-site"] !== "same-origin") return `Sec-Fetch-Site is ${h["sec-fetch-site"] ?? "missing"}`;
   const origin = h.origin;
-  if (origin !== undefined) {
+  if (origin !== undefined && origin !== "null") {
     try {
-      if (!LOOPBACK_NAMES.has(new URL(String(origin)).hostname.toLowerCase())) return false;
+      if (!LOOPBACK_NAMES.has(new URL(String(origin)).hostname.toLowerCase())) return "Origin is not localhost";
     } catch {
-      return false; // includes Origin: null (sandboxed frames, file:// pages)
+      return "Origin is not a URL";
     }
   }
-  return true;
+  return null;
 }
 
 export function createLoginRouter(provider: iFoodOAuthProvider, opts: LoginRouterOptions = {}): Router {
@@ -558,8 +563,9 @@ export function createLoginRouter(provider: iFoodOAuthProvider, opts: LoginRoute
 
   if (chromeLogin) {
     router.post("/login/chrome", rateLimits.loginVerify, form, async (req, res) => {
-      if (!isDirectLocalRequest(req)) {
-        console.warn("[security] chrome login refused: not a direct request from this PC");
+      const refusal = directLocalRefusal(req);
+      if (refusal) {
+        console.warn(`[security] chrome login refused: ${refusal}`);
         res.status(403).send(page(`<h1>Não permitido</h1><p class="sub">Entrar com o Chrome só funciona no próprio PC do servidor, pelo endereço localhost.</p>`));
         return;
       }
