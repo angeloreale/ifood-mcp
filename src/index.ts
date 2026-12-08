@@ -20,6 +20,7 @@ import {
 import type { AxiosError, AxiosRequestConfig } from "axios";
 
 import {
+  IFOOD_TRANSPORT,
   MAIN_URL,
   WSLOJA_URL,
   ToolInputError,
@@ -1183,7 +1184,13 @@ export async function executeTool(
     }
 
     console.error(`[ifood-mcp] FAIL tool=${def.name} ${def.method.toUpperCase()} ${def.pathTemplate} status=${status ?? "network"}`);
-    return textResult(`API Error (${status ?? "unknown"}): ${msg}${checkoutHint}`, true);
+    // In Chrome mode a 403 is almost always iFood's bot check waiting for a human
+    // (captcha / "press and hold") in the iFood tab, not a token problem.
+    const captchaHint =
+      status === 403 && IFOOD_TRANSPORT === "browser"
+        ? " The iFood website is probably showing a captcha (\"confirm you are human\" / \"press and hold\") in the iFood tab of the user's Chrome on the server PC. Ask the user to solve it there, then retry once. Retrying before that will not help."
+        : "";
+    return textResult(`API Error (${status ?? "unknown"}): ${msg}${captchaHint}${checkoutHint}`, true);
   }
 }
 
