@@ -12,10 +12,11 @@
 - Num clone novo, ative o hook com: `git config core.hooksPath .githooks`
 
 ## Nunca enfraqueça a trava de compra
-Tem dinheiro envolvido. O bot prepara o pedido, e só a pessoa pode aprová-lo, com o PIN na página de aprovação.
+Tem dinheiro envolvido. O bot prepara o pedido, e só a pessoa pode aprová-lo na página de aprovação, com Face ID (passkey) ou, antes de cadastrar uma passkey, com o PIN.
 
 Não remova nem afrouxe nada disto (`src/checkout/guard.ts`) só para "fazer funcionar":
-- o PIN;
+- o PIN (guardado só como hash) e as passkeys: com uma passkey cadastrada, o PIN não aprova nem cadastra aparelhos;
+- no bot de aprovação do Telegram: a lista de IDs permitidos, a exigência de conversa privada e a confirmação em dois toques;
 - o payload congelado;
 - a conferência de itens e do total;
 - a lista de campos permitidos.

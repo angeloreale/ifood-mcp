@@ -5,6 +5,8 @@
 
 import { createHash } from "crypto";
 
+import { PASSKEY_SCRIPT } from "../checkout/passkey-script.js";
+
 export const STYLE = `
   :root {
     --bg: #f4f4f4;
@@ -156,6 +158,12 @@ export const STYLE = `
   .btn.secondary { background: transparent; color: var(--ink-soft); border-color: var(--line); }
   .btn.secondary:hover { background: var(--field-bg); color: var(--ink); }
   .alert.warn { color: #b45309; background: rgba(180,83,9,0.07); border-color: rgba(180,83,9,0.25); }
+  .pk-msg { margin: 10px 0 0; font-size: 13px; color: var(--ink-soft); min-height: 1em; }
+  .pk-msg.err { color: var(--error); }
+  .pk-msg.ok { color: var(--success); }
+  .pk-list { margin: 0 0 18px; padding: 0; list-style: none; font-size: 13px; }
+  .pk-list li { padding: 8px 0; border-bottom: 1px solid var(--line); color: var(--ink-soft); }
+  .pk-list li b { color: var(--ink); }
   @media (max-width: 520px) { .card { padding: 26px 22px 22px; } }
 `;
 
@@ -184,7 +192,7 @@ export function escapeHtml(s: string): string {
 
 export function page(
   body: string,
-  opts: { title?: string; scope?: string; footer?: string } = {}
+  opts: { title?: string; scope?: string; footer?: string; passkeyScript?: boolean } = {}
 ): string {
   const title = opts.title ?? "iFood MCP · Autenticação";
   const scope = opts.scope ?? "MCP · Autenticação";
@@ -206,7 +214,7 @@ export function page(
     ${body}
   </div>
   <p class="footer-note">${escapeHtml(footer)}</p>
-  </main><script>${SCRIPT}</script></body></html>`;
+  </main><script>${SCRIPT}</script>${opts.passkeyScript ? `<script>${PASSKEY_SCRIPT}</script>` : ""}</body></html>`;
 }
 
 export function alertBox(kind: "error" | "success" | "warn", msg: string): string {
@@ -217,5 +225,7 @@ export function alertBox(kind: "error" | "success" | "warn", msg: string): strin
   return `<div class="alert ${kind}" role="${kind === "error" ? "alert" : "status"}">${icon}<span>${escapeHtml(msg)}</span></div>`;
 }
 
-/** CSP hash for the one inline <script> block we ship. */
-export const SCRIPT_CSP_HASH = `'sha256-${createHash("sha256").update(SCRIPT, "utf8").digest("base64")}'`;
+const cspHash = (js: string) => `'sha256-${createHash("sha256").update(js, "utf8").digest("base64")}'`;
+
+/** CSP hashes for the inline <script> blocks we ship (nothing else may run). */
+export const SCRIPT_CSP_HASH = `${cspHash(SCRIPT)} ${cspHash(PASSKEY_SCRIPT)}`;

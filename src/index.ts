@@ -30,8 +30,8 @@ import {
 } from "./security/net.js";
 import { EncryptedJsonFile } from "./security/secure-file.js";
 import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
-import { CheckoutGuard, GuardError, guardFromEnv } from "./checkout/guard.js";
-import { startLocalApprovalServer } from "./checkout/approval-server.js";
+import { CheckoutGuard, GuardError } from "./checkout/guard.js";
+import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
 import { MAX_BRANDS, comparePrices, searchTermsFor } from "./search/compare.js";
 
 export { MAIN_URL };
@@ -796,7 +796,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_checkout_request_approval",
     description:
-      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total — they approve it with their own PIN. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
+      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total — they approve it on that page with Face ID (passkey) or their PIN. Never ask for the PIN or accept it in chat. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
     inputSchema: {
       type: "object",
       properties: {
@@ -968,7 +968,11 @@ function executeLocalTool(
         ...guard.publicView(a),
         warnings: a.summary.warnings,
         nextSteps:
-          "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova com o PIN dele. Depois consulte ifood_checkout_status e, quando estiver 'approved', chame ifood_checkout com o approvalId. Não altere o carrinho até lá.",
+          [
+            "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com Face ID (ou PIN) — nunca peça o PIN no chat.",
+            ...guard.approvalHints,
+            "Depois consulte ifood_checkout_status e, quando estiver 'approved', chame ifood_checkout com o approvalId. Não altere o carrinho até lá.",
+          ].join(" "),
       });
     }
     if (def.name === "ifood_checkout_status") {
@@ -1240,10 +1244,11 @@ function warnAboutPlaintextSecrets() {
 
 export async function main() {
   warnAboutPlaintextSecrets();
-  const port = Number(process.env.APPROVAL_PORT ?? 3939);
-  stdioGuard = guardFromEnv(`http://127.0.0.1:${port}`);
-  if (stdioGuard.enabled) startLocalApprovalServer(stdioGuard, port);
-  else console.error("[ifood-mcp] checkout disabled (set CHECKOUT_APPROVAL_PIN to enable approved purchases)");
+  const approval = approvalSetupFromEnv(`http://127.0.0.1:${Number(process.env.APPROVAL_PORT ?? 3939)}`);
+  stdioGuard = approval.guard;
+  console.error(`[ifood-mcp] checkout: ${describeApproval(approval)}`);
+  if (stdioGuard.enabled) startApprovalServer(approval).unref(); // the stdio transport owns the process lifetime
+  approval.telegram?.start();
   setInterval(() => stdioGuard?.sweep(), 5 * 60_000).unref();
 
   const transport = new StdioServerTransport();

@@ -13,7 +13,9 @@
  *   POST /token
  *   POST /revoke
  *   GET  /login      (HTML — iFood OTP login, allowlisted accounts only)
- *   GET  /checkout/approve/:id  (HTML — human approval of a purchase)
+ *   GET  /checkout/approve/:id  (HTML — human approval of a purchase; on its own
+ *                                 listener at APPROVAL_PORT when APPROVAL_PUBLIC_URL is set)
+ *   GET  /checkout/passkeys     (HTML — register Face ID for approvals)
  *   ALL  /mcp        (MCP Streamable HTTP, Bearer-protected)
  *   GET  /healthz
  *
@@ -48,8 +50,8 @@ import {
   securityHeaders,
   trustProxySetting,
 } from "./http/security.js";
-import { guardFromEnv } from "./checkout/guard.js";
 import { createApprovalRouter } from "./checkout/approval-router.js";
+import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
 import { persistenceFromEnv } from "./http/persist.js";
 import { IFOOD_TRANSPORT } from "./security/net.js";
 import { browserTransportFromEnv, closeSharedBrowser } from "./security/browser-transport.js";
@@ -69,7 +71,8 @@ const JWT_SECRET = new TextEncoder().encode(JWT_SECRET_STR);
 const issuerUrl = new URL(PUBLIC_URL);
 const resourceUrl = new URL("/mcp", PUBLIC_URL);
 
-const guard = guardFromEnv(PUBLIC_URL);
+const approval = approvalSetupFromEnv(PUBLIC_URL);
+const guard = approval.guard;
 
 const provider = new iFoodOAuthProvider({
   issuerUrl,
@@ -112,7 +115,11 @@ app.use(
 );
 
 app.use(createLoginRouter(provider));
-app.use(createApprovalRouter(guard));
+// With APPROVAL_PUBLIC_URL the approval pages get their own listener (the one
+// you expose to your phone); the MCP/OAuth server never leaves localhost.
+if (approval.separate) startApprovalServer(approval);
+else app.use(createApprovalRouter(guard, approval.passkeys));
+approval.telegram?.start();
 
 app.get("/healthz", (_req, res) => {
   res.json({ ok: true });
@@ -206,7 +213,7 @@ app.listen(PORT, HOST, () => {
   console.log(`  Tools:          ${toolDefinitions.length}`);
   console.log(`  Allowed iFood accounts: ${ALLOWED_ACCOUNT_IDS.size || "NONE — every login will be refused until you set ALLOWED_IFOOD_ACCOUNT_IDS"}`);
   console.log(`  OAuth redirects: ${describeRedirectPolicy()}`);
-  console.log(`  Checkout: ${guard.enabled ? "enabled (human approval with PIN)" : "DISABLED (set CHECKOUT_APPROVAL_PIN)"}`);
+  console.log(`  Checkout: ${describeApproval(approval)}`);
   console.log(
     `  Login state:    ${persistence ? `saved encrypted (${restoredSessions} iFood session(s) restored)` : "memory only (set IFOOD_TOKEN_ENCRYPTION_KEY to keep logins across restarts)"}`
   );
@@ -221,6 +228,7 @@ app.listen(PORT, HOST, () => {
 });
 
 async function shutdown(): Promise<void> {
+  approval.telegram?.stop();
   await persistence?.flush().catch(() => {});
   await closeSharedBrowser().catch(() => {});
   process.exit(0);
