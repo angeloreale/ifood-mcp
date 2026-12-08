@@ -315,6 +315,15 @@ function describeAddress(a: unknown): string | undefined {
   return line.length ? line.join(" — ") : undefined;
 }
 
+/**
+ * iFood now answers cart calls with { cartResponse: <cart>, signature }. Keep
+ * working on the cart itself, as before: its id, items and totals, and the
+ * exact object later sent back as checkout's cartRequest.
+ */
+export function unwrapCart(resp: unknown): unknown {
+  return isObj(resp) && isObj(resp.cartResponse) ? resp.cartResponse : resp;
+}
+
 function findCartId(resp: unknown): string | undefined {
   if (!isObj(resp)) return undefined;
   for (const k of ["cartId", "id", "uuid"]) if (str(resp[k])) return str(resp[k]);
@@ -424,7 +433,8 @@ export class CheckoutGuard {
     return `${userKey}|${cartId}`;
   }
 
-  recordCartCreate(userKey: string, args: Record<string, unknown>, response: unknown): string | undefined {
+  recordCartCreate(userKey: string, args: Record<string, unknown>, rawResponse: unknown): string | undefined {
+    const response = unwrapCart(rawResponse);
     const cartId = findCartId(response);
     if (!cartId) {
       console.error("[audit] cart_created but no cart id found in iFood response; checkout approval will be unavailable for it");
@@ -466,7 +476,8 @@ export class CheckoutGuard {
     }
   }
 
-  recordCartUpdate(userKey: string, cartId: string, response: unknown): void {
+  recordCartUpdate(userKey: string, cartId: string, rawResponse: unknown): void {
+    const response = unwrapCart(rawResponse);
     const rec = this.carts.get(this.key(userKey, cartId));
     if (!rec) return;
     if (isObj(response)) {

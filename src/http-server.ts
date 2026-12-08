@@ -46,6 +46,7 @@ import {
   ALLOWED_ACCOUNT_IDS,
   checkPublicUrl,
   describeRedirectPolicy,
+  isLoopbackHost,
   rateLimits,
   securityHeaders,
   trustProxySetting,
@@ -114,7 +115,10 @@ app.use(
   })
 );
 
-app.use(createLoginRouter(provider));
+// "Entrar com o meu Chrome" hands over the session logged in on this PC's Chrome,
+// so it only exists when the server itself is only reachable on this PC.
+const chromeLogin = IFOOD_TRANSPORT === "browser" && isLoopbackHost(issuerUrl.hostname) && isLoopbackHost(HOST);
+app.use(createLoginRouter(provider, { chromeLogin }));
 // With APPROVAL_PUBLIC_URL the approval pages get their own listener (the one
 // you expose to your phone); the MCP/OAuth server never leaves localhost.
 if (approval.separate) startApprovalServer(approval);
@@ -218,6 +222,11 @@ app.listen(PORT, HOST, () => {
     `  Login state:    ${persistence ? `saved encrypted (${restoredSessions} iFood session(s) restored)` : "memory only (set IFOOD_TOKEN_ENCRYPTION_KEY to keep logins across restarts)"}`
   );
   console.log(`  iFood transport: ${IFOOD_TRANSPORT === "browser" ? "Chrome page (Cloudflare-friendly)" : "direct HTTPS"}`);
+  if (IFOOD_TRANSPORT === "browser") {
+    console.log(
+      `  Login via Chrome: ${chromeLogin ? "on (button on the login page; sessions follow the iFood login in Chrome)" : "off (server is not localhost-only)"}`
+    );
+  }
   if (IFOOD_TRANSPORT === "browser") {
     // Open Chrome now so the first tool call doesn't pay the ~10s Cloudflare check.
     browserTransportFromEnv()

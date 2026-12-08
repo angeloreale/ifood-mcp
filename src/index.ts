@@ -20,6 +20,7 @@ import {
 import type { AxiosError, AxiosRequestConfig } from "axios";
 
 import {
+  IFOOD_TRANSPORT,
   MAIN_URL,
   WSLOJA_URL,
   ToolInputError,
@@ -33,6 +34,7 @@ import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError } from "./checkout/guard.js";
 import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
 import { MAX_BRANDS, comparePrices, searchTermsFor } from "./search/compare.js";
+import { compactPaymentMethods } from "./payment-methods.js";
 
 export { MAIN_URL };
 
@@ -616,23 +618,32 @@ export const toolDefinitions: McpToolDefinition[] = [
   // ─── Payment Methods ─────────────────────────────────────────────────────────
   {
     name: "ifood_payment_methods",
-    description: "List the customer's available wallet payment methods (credit card, PIX, etc.).",
-    inputSchema: { type: "object", properties: {} },
+    description:
+      "List the customer's wallet payment methods (saved cards, wallets, vouchers…), compacted to id, name, method, type and brand. Use `filter` to narrow it (e.g. 'credit', 'visa'). For PIX, use ifood_merchant_payment_methods with filter 'pix': PIX is offered per store.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filter: { type: "string", description: "Only methods whose method, brand or name contains this (case-insensitive), e.g. 'pix', 'credit', 'visa'" },
+      },
+    },
     method: "get",
     pathTemplate: "/v1/payments/br/wallet/payment-methods",
     baseUrl: "main",
     requiresAuth: true,
+    transform: (data, args) => compactPaymentMethods(data, args.filter),
   },
   {
     name: "ifood_merchant_payment_methods",
-    description: "List payment methods accepted by a specific merchant.",
+    description:
+      "List payment methods accepted by a specific merchant (PIX included when the store accepts it), compacted to id, name, method, type and brand. Use `filter` (e.g. 'pix') to get just that one, then pass its id to ifood_cart_set_payment_method.",
     inputSchema: {
       type: "object",
       properties: {
         merchantId: { type: "string", description: "Merchant UUID" },
+        filter: { type: "string", description: "Only methods whose method, brand or name contains this (case-insensitive), e.g. 'pix', 'credit'" },
         tags: {
           type: "string",
-          description: "Filter tag, e.g. 'delivered_by_ifood' (default)",
+          description: "iFood tag sent to the API, e.g. 'delivered_by_ifood' (default). Not a payment filter: use `filter` for that.",
         },
       },
       required: ["merchantId"],
@@ -643,6 +654,7 @@ export const toolDefinitions: McpToolDefinition[] = [
     pathParams: ["merchantId"],
     queryParams: ["tags"],
     requiresAuth: true,
+    transform: (data, args) => compactPaymentMethods(data, args.filter),
   },
 
   // ─── Cart ────────────────────────────────────────────────────────────────────
@@ -769,7 +781,8 @@ export const toolDefinitions: McpToolDefinition[] = [
   },
   {
     name: "ifood_cart_set_payment_method",
-    description: "Set the payment method on an existing cart using payment method IDs from ifood_payment_methods.",
+    description:
+      "Set the payment method on an existing cart. Pass the id(s) from ifood_merchant_payment_methods (e.g. the one with method 'PIX') or ifood_payment_methods. Sent like the iFood website does: PUT /v2/carts/{cartId}/paymentMethod with [{ id }].",
     inputSchema: {
       type: "object",
       properties: {
@@ -783,10 +796,10 @@ export const toolDefinitions: McpToolDefinition[] = [
       required: ["cartId", "paymentMethods"],
     },
     method: "put",
-    pathTemplate: "/v1/carts/{cartId}/paymentMethod",
+    pathTemplate: "/v2/carts/{cartId}/paymentMethod",
     baseUrl: "main",
     pathParams: ["cartId"],
-    bodyUnwrap: "paymentMethods",
+    bodyUnwrap: "_paymentMethods",
     requiresAuth: true,
     requiresAccessKey: true,
     mutatesCart: true,
@@ -796,7 +809,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_checkout_request_approval",
     description:
-      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total — they approve it on that page with Face ID (passkey) or their PIN. Never ask for the PIN or accept it in chat. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
+      "Step 1 of paying: ask the human to approve an order. The server checks that the iFood cart contains exactly expectedItems and that the cart total and payment amount equal expectedTotal, then returns an approvalUrl. Send that link to the user and tell them the total. They approve on that page (Face ID / passkey; the PIN only until a passkey is registered) and, when the server has a Telegram approval bot, also with its buttons there. Follow the nextSteps returned: they say which applies. Never ask for a PIN or accept one in chat. You can NOT approve it yourself. Then poll ifood_checkout_status and, once status is 'approved', call ifood_checkout. Any cart change after this call voids the approval.",
     inputSchema: {
       type: "object",
       properties: {
@@ -969,7 +982,9 @@ function executeLocalTool(
         warnings: a.summary.warnings,
         nextSteps:
           [
-            "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com Face ID (ou PIN) — nunca peça o PIN no chat.",
+            guard.pinApprovalAllowed
+              ? "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com o PIN (ou Face ID, se já cadastrou). Nunca peça o PIN no chat."
+              : "Envie o approvalUrl ao usuário com o total e a lista de itens. Ele aprova nessa página com Face ID. Não fale em PIN: neste servidor o PIN não aprova compras.",
             ...guard.approvalHints,
             "Depois consulte ifood_checkout_status e, quando estiver 'approved', chame ifood_checkout com o approvalId. Não altere o carrinho até lá.",
           ].join(" "),
@@ -1086,6 +1101,16 @@ export async function executeTool(
       if (args.delivery) cartBody.delivery = args.delivery;
       if (args.account) cartBody.account = args.account;
       config.data = cartBody;
+    } else if (def.bodyUnwrap === "_paymentMethods") {
+      // The website sends [{ "id": "<payment method id>" }]; plain id strings get a 400.
+      const list = Array.isArray(args.paymentMethods) ? args.paymentMethods : [];
+      const ids = list
+        .map((v) => (typeof v === "string" ? v : v && typeof v === "object" ? (v as { id?: unknown }).id : undefined))
+        .filter((v): v is string => typeof v === "string" && /^[\w-]{8,64}$/.test(v));
+      if (!ids.length || ids.length !== list.length) {
+        return textResult("paymentMethods must be a non-empty list of payment method ids (from ifood_merchant_payment_methods).", true);
+      }
+      config.data = ids.map((id) => ({ id }));
     } else if (def.bodyUnwrap) {
       const raw = args[def.bodyUnwrap];
       if (raw !== undefined) config.data = raw;
@@ -1161,7 +1186,13 @@ export async function executeTool(
     }
 
     console.error(`[ifood-mcp] FAIL tool=${def.name} ${def.method.toUpperCase()} ${def.pathTemplate} status=${status ?? "network"}`);
-    return textResult(`API Error (${status ?? "unknown"}): ${msg}${checkoutHint}`, true);
+    // In Chrome mode a 403 is almost always iFood's bot check waiting for a human
+    // (captcha / "press and hold") in the iFood tab, not a token problem.
+    const captchaHint =
+      status === 403 && IFOOD_TRANSPORT === "browser"
+        ? " The iFood website is probably showing a captcha (\"confirm you are human\" / \"press and hold\") in the iFood tab of the user's Chrome on the server PC. Ask the user to solve it there, then retry once. Retrying before that will not help."
+        : "";
+    return textResult(`API Error (${status ?? "unknown"}): ${msg}${captchaHint}${checkoutHint}`, true);
   }
 }
 

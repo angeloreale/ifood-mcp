@@ -286,6 +286,25 @@ export class BrowserTransport {
     return out as BrowserFetchResponse;
   }
 
+  /**
+   * The iFood website's cookies, read from the server's own iFood tab (only
+   * https://www.ifood.com.br/). `reload` reloads the tab first, so the website
+   * renews an expired login by itself. See browser-session.ts.
+   */
+  async readIfoodCookies(opts: { reload: boolean }): Promise<{ name: string; value: string }[]> {
+    const page = await this.ready();
+    if (opts.reload) await this.goHome(page);
+    const cdp = await page.createCDPSession();
+    try {
+      const { cookies } = (await cdp.send("Network.getCookies", { urls: [HOME_URL] })) as {
+        cookies: { name: string; value: string }[];
+      };
+      return cookies.map((c) => ({ name: c.name, value: c.value }));
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  }
+
   async close(): Promise<void> {
     const b = this.browser;
     const p = this.page;
@@ -320,7 +339,9 @@ export function browserTransportFromEnv(): BrowserTransport {
 }
 
 /** Tests only: replace the shared transport with a fake. */
-export function setSharedBrowserTransport(t: Pick<BrowserTransport, "fetch" | "close"> | undefined): void {
+export function setSharedBrowserTransport(
+  t: (Pick<BrowserTransport, "fetch" | "close"> & Partial<Pick<BrowserTransport, "readIfoodCookies">>) | undefined
+): void {
   shared = t as BrowserTransport | undefined;
 }
 

@@ -90,12 +90,15 @@ IFOOD_BROWSER_MODE=attach
 3. Abre uma aba em www.ifood.com.br: é a aba do servidor. Deixe aberta.
 
 Como funciona e quais são os limites:
-- Nada é disfarçado e nenhum cookie é copiado para fora do navegador. Os pedidos são `fetch` feitos pela própria página do iFood, que já passou pela verificação no seu navegador.
+- Nada é disfarçado. Os pedidos são `fetch` feitos pela própria página do iFood, que já passou pela verificação no seu navegador.
+- **Login sem copiar nada:** na página de login aparece o botão **"Entrar com o meu Chrome"**. Entre na sua conta em www.ifood.com.br no Chrome e clique nele. O servidor lê o login do iFood (cookies `aAccessToken`, `aRefreshToken`, `aAccountId`…) na aba dele, confere com o iFood, confere `ALLOWED_IFOOD_ACCOUNT_IDS` e salva criptografado. Os tokens vão do Chrome para o servidor no mesmo PC e não aparecem em nenhum lugar.
+- **O login acompanha o Chrome:** o site do iFood renova o próprio login e troca o refresh token a cada renovação. Por isso, neste modo, o servidor nunca gasta o refresh token (isso deslogaria o site). Quando o acesso salvo vence, ele lê o login atual na aba do iFood (recarregando a aba, se preciso, para o site se renovar). Enquanto o Chrome estiver logado no iFood, você não precisa logar de novo. Ele só aceita a mesma conta: se o Chrome estiver em outra conta, avisa e não troca.
+- O botão só existe com o servidor em localhost (`PUBLIC_URL` e `HOST`) e só responde a pedidos feitos neste PC, direto, sem proxy no meio e pela própria página de login.
 - O servidor só se liga à aba que ele abriu e a abas do iFood. As suas outras abas ficam de fora. Ao desligar, ele fecha a aba dele e se desconecta, sem fechar o seu Chrome.
 - **O Chrome precisa ficar aberto.** E a cada vez que o servidor reinicia, o Chrome pergunta "Permitir?" de novo. Para cortar o acesso, desligue a opção em `chrome://inspect/#remote-debugging`.
 - Você aceita o risco: automatizar a sua conta pode ir contra os termos de uso do iFood.
 - Também existe `IFOOD_BROWSER_MODE=launch`, que abre um Chrome separado com perfil próprio. Nos nossos testes, a Cloudflare fica em loop de verificação nesse modo, porque o navegador se declara automatizado.
-- Com este modo, o login por código também chega ao iFood, mas ele pode responder **428** (pede um captcha que só o site faz). Nesse caso, ligue `ENABLE_TOKEN_PASTE=1` e use **"já tenho os tokens (avançado)"** na página de login: cole o `authorization` (aba Rede do F12) e o cookie `aRefreshToken`. Com o refresh token, o servidor renova o acesso sozinho.
+- Com este modo, o login por código também chega ao iFood, mas ele pode responder **428** (pede um captcha que só o site faz). Use **"Entrar com o meu Chrome"**. Colar tokens (`ENABLE_TOKEN_PASTE=1`) continua existindo como último recurso.
 
 Depois registre o servidor no seu cliente.
 
@@ -216,14 +219,14 @@ claude mcp add --transport stdio ifood \
 | `ifood_item_detail` | Detalhes de um item (preço, descrição, opções) |
 | `ifood_customer_merchant_items` | Itens que você já pediu numa loja |
 | `ifood_reviews` | Avaliações da loja, paginadas |
-| `ifood_merchant_payment_methods` | Formas de pagamento aceitas por uma loja |
+| `ifood_merchant_payment_methods` | Formas de pagamento aceitas por uma loja, inclusive PIX (resumidas; `filter: "pix"` traz só o PIX) |
 
 ### 🎁 Fidelidade e carteira
 | Ferramenta | Descrição |
 | --- | --- |
 | `ifood_loyalty_cards` | Clube iFood, cartões de selos etc. |
 | `ifood_benefits` | Benefícios da carteira, cupons e promoções na sua região |
-| `ifood_payment_methods` | Formas de pagamento salvas |
+| `ifood_payment_methods` | Formas de pagamento da carteira (resumidas, com `filter`) |
 
 ### 🛒 Carrinho e compra
 | Ferramenta | Descrição |
@@ -358,6 +361,8 @@ src/
   security/
     net.ts              lista de hosts do iFood permitidos, axios endurecido, validação de IDs, ocultação de segredos
     secure-file.ts      arquivo de tokens criptografado com AES-256-GCM (stdio)
+    browser-transport.ts  pedidos ao iFood de dentro de uma aba do Chrome
+    browser-session.ts  login do iFood lido do Chrome ("Entrar com o meu Chrome" e renovação)
   search/
     compare.ts          comparação de preços sobre a busca da aba Itens
   checkout/
@@ -395,6 +400,7 @@ test/                   testes da trava, das ferramentas e da comparação de pr
   Atrás de um proxy, configure `TRUST_PROXY`.
 - 🎫 Os access tokens são só HS256, presos à audiência, e param de funcionar quando a sessão do iFood acaba. Revogar o último refresh token de um cliente desloga o usuário.
 - 🧾 O login colando tokens fica desligado por padrão (para ligar, use `ENABLE_TOKEN_PASTE=1`). Os tokens colados são conferidos com o iFood antes de serem aceitos.
+- 🌐 "Entrar com o meu Chrome" entrega a sessão de quem está logado no Chrome deste PC. Por isso só existe com o servidor em localhost e recusa pedidos que chegam por proxy (`X-Forwarded-For`, `Forwarded`) ou de outro site (`Sec-Fetch-Site`, `Origin`). O token lido também é conferido com o iFood antes de ser aceito.
 
 **Seu dinheiro**
 - 💳 Compras exigem Face ID (passkey) ou, antes do cadastro, o seu PIN na página de aprovação (veja *Como funciona uma compra* acima). Você também pode definir um teto por pedido em `CHECKOUT_MAX_TOTAL_BRL`.
@@ -417,7 +423,7 @@ test/                   testes da trava, das ferramentas e da comparação de pr
 **Aviso legal**
 - ⚠️ **Não oficial.** O iFood não publica uma API pública. Este projeto usa os endpoints do site de consumidor, que podem mudar sem aviso. Use por sua conta e respeite os [Termos de Uso do iFood](https://www.ifood.com.br/termos-e-politicas).
 - 🧪 O formato das respostas de carrinho e de checkout não é documentado. A trava de compra **falha fechada**: se não encontrar um total verificável no carrinho do iFood ou no valor do pagamento, ela se recusa a criar a aprovação. Se isso acontecer com um carrinho real, abra uma issue com o formato do carrinho, sem dados pessoais.
-- 🛡️ Em algum momento, o login pode disparar a detecção de bots do iFood. Se aparecerem erros estranhos no login, ative `ENABLE_TOKEN_PASTE=1` e use a alternativa `/login/paste`.
+- 🛡️ Em algum momento, o login pode disparar a detecção de bots do iFood. Se aparecerem erros estranhos no login, use "Entrar com o meu Chrome" (modo Chrome) ou, em último caso, ative `ENABLE_TOKEN_PASTE=1` e use `/login/paste`.
 
 ## Contribuindo
 

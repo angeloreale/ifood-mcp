@@ -207,3 +207,46 @@ test("encrypted token file: 0600, not plaintext, wrong key ignored", async () =>
   assert.throws(() => new EncryptedJsonFile(path, "short"));
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("set_payment_method: sent like the website, PUT /v2/carts/{id}/paymentMethod with [{ id }]", async () => {
+  calls.length = 0;
+  nextResponse = () => ({ status: 200, data: { cartResponse: { id: "cart-9" }, signature: "s" } });
+  const r = await executeTool(
+    def("ifood_cart_set_payment_method"),
+    { cartId: "cart-9", paymentMethods: ["75354fd8-0000-4000-8000-00000000c0de"] },
+    provider
+  );
+  assert.equal(r.isError, undefined);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url ?? "", /\/v2\/carts\/cart-9\/paymentMethod$/);
+  assert.equal(calls[0].method, "put");
+  assert.deepEqual(calls[0].data, [{ id: "75354fd8-0000-4000-8000-00000000c0de" }]);
+
+  // objects are accepted too; junk is refused before any request
+  calls.length = 0;
+  await executeTool(def("ifood_cart_set_payment_method"), { cartId: "cart-9", paymentMethods: [{ id: "abcdef12-3456" }] }, provider);
+  assert.deepEqual(calls[0].data, [{ id: "abcdef12-3456" }]);
+  calls.length = 0;
+  const bad = await executeTool(def("ifood_cart_set_payment_method"), { cartId: "cart-9", paymentMethods: ["../x"] }, provider);
+  assert.equal(bad.isError, true);
+  assert.equal(calls.length, 0);
+});
+
+test("request_approval tells the bot the real way to approve: no PIN talk once Face ID is registered", async () => {
+  const guard = new CheckoutGuard({ approvalBaseUrl: "x", pin: "482913" });
+  const ctx = { userKey: "u", guard };
+  nextResponse = () => ({ status: 200, data: { cartResponse: { id: "cart-8", items: [{ itemId: "a", quantity: 1 }], total: 10 }, signature: "s" } });
+  await executeTool(def("ifood_cart_create"), { merchant: { id: "m" }, items: [{ id: "a", quantity: 1 }] }, provider, ctx);
+  const ask = () =>
+    executeTool(
+      def("ifood_checkout_request_approval"),
+      { cartId: "cart-8", checkoutPayload: {}, expectedItems: [{ id: "a", quantity: 1 }], expectedTotal: 10 },
+      provider,
+      ctx
+    );
+  assert.match(JSON.parse(text(await ask())).nextSteps, /com o PIN/);
+  guard.setPasskeyPolicy(() => true);
+  const steps = JSON.parse(text(await ask())).nextSteps as string;
+  assert.match(steps, /Face ID/);
+  assert.match(steps, /Não fale em PIN/);
+});

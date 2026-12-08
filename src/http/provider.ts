@@ -119,15 +119,18 @@ export class iFoodOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     resource?: URL
   ): Promise<OAuthTokens> {
+    // Refusals are logged (never the token) so a client that suddenly needs a new
+    // login can be explained.
+    const refuse: (why: string) => never = (why) => {
+      console.warn(`[security] refresh refused client=${client.client_id.slice(0, 12)}: ${why}`);
+      throw new InvalidGrantError(why);
+    };
     const rec = this.refreshTokens.take(refreshToken);
-    if (!rec) throw new InvalidGrantError("refresh token is invalid or expired");
-    if (rec.clientId !== client.client_id) throw new InvalidGrantError("client_id mismatch");
-    if (resource && rec.resource && rec.resource !== resource.href) {
-      throw new InvalidGrantError("resource mismatch");
-    }
-    if (!this.userTokens.has(rec.userSub)) {
-      throw new InvalidGrantError("downstream session expired; re-authenticate via the login page");
-    }
+    if (!rec) refuse("refresh token is invalid or expired");
+    // A token shown by another client is burned (taken above), not handed back.
+    if (rec.clientId !== client.client_id) refuse(`client_id mismatch (token belongs to ${rec.clientId.slice(0, 12)})`);
+    if (resource && rec.resource && rec.resource !== resource.href) refuse("resource mismatch");
+    if (!this.userTokens.has(rec.userSub)) refuse("downstream session expired; re-authenticate via the login page");
 
     return this.issueTokens({
       clientId: client.client_id,
