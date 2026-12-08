@@ -219,14 +219,14 @@ claude mcp add --transport stdio ifood \
 | `ifood_item_detail` | Detalhes de um item (preço, descrição, opções) |
 | `ifood_customer_merchant_items` | Itens que você já pediu numa loja |
 | `ifood_reviews` | Avaliações da loja, paginadas |
-| `ifood_merchant_payment_methods` | Formas de pagamento aceitas por uma loja |
+| `ifood_merchant_payment_methods` | Formas de pagamento aceitas por uma loja, inclusive PIX (resumidas; `filter: "pix"` traz só o PIX) |
 
 ### 🎁 Fidelidade e carteira
 | Ferramenta | Descrição |
 | --- | --- |
 | `ifood_loyalty_cards` | Clube iFood, cartões de selos etc. |
 | `ifood_benefits` | Benefícios da carteira, cupons e promoções na sua região |
-| `ifood_payment_methods` | Formas de pagamento salvas |
+| `ifood_payment_methods` | Formas de pagamento da carteira (resumidas, com `filter`) |
 
 ### 🛒 Carrinho e compra
 | Ferramenta | Descrição |

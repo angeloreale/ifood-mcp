@@ -33,6 +33,7 @@ import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError } from "./checkout/guard.js";
 import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
 import { MAX_BRANDS, comparePrices, searchTermsFor } from "./search/compare.js";
+import { compactPaymentMethods } from "./payment-methods.js";
 
 export { MAIN_URL };
 
@@ -616,23 +617,32 @@ export const toolDefinitions: McpToolDefinition[] = [
   // ─── Payment Methods ─────────────────────────────────────────────────────────
   {
     name: "ifood_payment_methods",
-    description: "List the customer's available wallet payment methods (credit card, PIX, etc.).",
-    inputSchema: { type: "object", properties: {} },
+    description:
+      "List the customer's wallet payment methods (saved cards, wallets, vouchers…), compacted to id, name, method, type and brand. Use `filter` to narrow it (e.g. 'credit', 'visa'). For PIX, use ifood_merchant_payment_methods with filter 'pix': PIX is offered per store.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filter: { type: "string", description: "Only methods whose method, brand or name contains this (case-insensitive), e.g. 'pix', 'credit', 'visa'" },
+      },
+    },
     method: "get",
     pathTemplate: "/v1/payments/br/wallet/payment-methods",
     baseUrl: "main",
     requiresAuth: true,
+    transform: (data, args) => compactPaymentMethods(data, args.filter),
   },
   {
     name: "ifood_merchant_payment_methods",
-    description: "List payment methods accepted by a specific merchant.",
+    description:
+      "List payment methods accepted by a specific merchant (PIX included when the store accepts it), compacted to id, name, method, type and brand. Use `filter` (e.g. 'pix') to get just that one, then pass its id to ifood_cart_set_payment_method.",
     inputSchema: {
       type: "object",
       properties: {
         merchantId: { type: "string", description: "Merchant UUID" },
+        filter: { type: "string", description: "Only methods whose method, brand or name contains this (case-insensitive), e.g. 'pix', 'credit'" },
         tags: {
           type: "string",
-          description: "Filter tag, e.g. 'delivered_by_ifood' (default)",
+          description: "iFood tag sent to the API, e.g. 'delivered_by_ifood' (default). Not a payment filter: use `filter` for that.",
         },
       },
       required: ["merchantId"],
@@ -643,6 +653,7 @@ export const toolDefinitions: McpToolDefinition[] = [
     pathParams: ["merchantId"],
     queryParams: ["tags"],
     requiresAuth: true,
+    transform: (data, args) => compactPaymentMethods(data, args.filter),
   },
 
   // ─── Cart ────────────────────────────────────────────────────────────────────
