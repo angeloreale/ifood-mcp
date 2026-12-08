@@ -42,11 +42,15 @@ before(async () => {
       const method = m[2];
       if (method !== "getUpdates") calls.push({ method, body });
       if (method === "getUpdates") {
+        // Like the real Bot API: an update is only dropped once a later getUpdates
+        // confirms it (offset > update_id). Handing it to a poller that was stopped
+        // must not lose it: on Node 20 an aborted fetch can leave its request open
+        // here, and it used to swallow the next test's updates.
+        const offset = Number(body.offset) || 0;
+        queue = queue.filter((u) => u.update_id >= offset);
         const send = () => {
-          if (res.destroyed || req.socket.destroyed) return; // poller was stopped: leave the queue alone
-          const out = queue;
-          queue = [];
-          reply(out);
+          if (res.destroyed || req.socket.destroyed) return;
+          reply(queue.filter((u) => u.update_id >= offset));
         };
         if (queue.length) send();
         else setTimeout(send, 30);
