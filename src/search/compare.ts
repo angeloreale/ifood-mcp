@@ -6,7 +6,7 @@
  *   sections[].cards[] (cardType MERCHANT_LIST_WITH_ITEMS_CAROUSEL).data.contents[] = merchant {
  *     id, name, distance (km), userRating, available,
  *     deliveryInfo { fee (centavos), timeMinMinutes, timeMaxMinutes, type },
- *     items[] { id, name, available, action "groceries-details?itemUuid=…&merchantUuid=…",
+ *     items[] { id, name, available (unreliable: false even for items in stock), action "groceries-details?itemUuid=…&merchantUuid=…",
  *               pricing { type: "REGULAR", unitPrice (centavos) } }
  *   }
  * The walker below is generic so other card types (CATALOG_ITEM_LIST…) also work.
@@ -27,7 +27,6 @@ export interface PriceOffer {
   deliveryTime?: string;
   distanceKm?: number;
   rating?: number;
-  available?: boolean;
   /** The term is only an ingredient/flavour here ("Morango com leite condensado"). Sorted last. */
   otherProduct?: boolean;
   /** Package size parsed from the item name, e.g. "395g". */
@@ -41,13 +40,17 @@ export interface PriceOffer {
   pieceName?: string;
   /** Price per piece (per comprimido, cápsula…), in reais, 4 decimals. */
   pricePerPiece?: number;
+  /** The term asked for a size (e.g. "500ml") and this item has that amount (g and ml taken as equal). */
+  sizeMatch?: boolean;
 }
 
 export const MAX_BRANDS = 5;
 
 /** The generic term plus one "term brand" search per brand (deduped, capped). */
 export function searchTermsFor(term: string, brands: unknown): string[] {
-  const base = term.trim();
+  // Search without the size ("creme de leite", not "creme de leite 500ml"): the size
+  // is matched on our side, and iFood's search finds fewer items with it.
+  const base = splitSize(term).base;
   const list = Array.isArray(brands) ? brands : [];
   const out = [base];
   for (const b of list) {
@@ -69,7 +72,6 @@ export interface CompareOptions {
   /** Drop items whose name contains any of these words. */
   exclude?: string[];
   sortBy?: "price" | "price_with_delivery" | "price_per_unit" | "price_per_piece";
-  onlyAvailable?: boolean;
   limit?: number;
 }
 
@@ -119,12 +121,25 @@ function readPricing(item: Obj): { price?: number; original?: number; type?: str
   };
 }
 
+const SIZE_SRC = String.raw`(?:(\d+)\s*(?:x|un\w*\s+de)\s*)?(\d+(?:[.,]\d+)?)\s*(kg|kilos?|g|gr|gramas?|ml|l|lt|litros?)\b`;
+
+/**
+ * "creme de leite 500ml" → base "creme de leite", size 500 ml. The size is matched
+ * separately, since names write it in many ways ("500 ml", "500ML", "500g").
+ */
+export function splitSize(term: string): { base: string; size?: ReturnType<typeof parseSize> } {
+  const size = parseSize(term);
+  if (!size) return { base: term.trim() };
+  const base = term.replace(new RegExp(SIZE_SRC, "i"), " ").replace(/\s+/g, " ").trim();
+  return base ? { base, size } : { base: term.trim() };
+}
+
 /** "Leite Condensado Moça Lata 395g" → 395 g; "Kit 3 x 395g" → 1185 g; "1,5L" → 1.5 L. */
 export function parseSize(
   name: string
 ): { label: string; amount: number; unit: "kg" | "L"; multiplied: boolean } | undefined {
   const n = normalize(name);
-  const m = n.match(/(?:(\d+)\s*(?:x|un\w*\s+de)\s*)?(\d+(?:[.,]\d+)?)\s*(kg|kilos?|g|gr|gramas?|ml|l|lt|litros?)\b/);
+  const m = n.match(new RegExp(SIZE_SRC));
   if (!m) return undefined;
   const mult = m[1] ? Number(m[1]) : 1;
   const qty = Number(m[2].replace(",", "."));
@@ -240,7 +255,6 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
           deliveryTime: typeof tMin === "number" && typeof tMax === "number" ? `${tMin}-${tMax} min` : undefined,
           distanceKm: typeof m?.distance === "number" ? round2(m.distance) : undefined,
           rating: typeof m?.userRating === "number" ? Math.round(m.userRating * 10) / 10 : undefined,
-          available: typeof node.available === "boolean" ? node.available : undefined,
           size: size?.label,
           pricePerKgOrL: size ? round2(price / size.amount) : undefined,
           perUnit: size?.unit,
@@ -267,7 +281,8 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
 
 export function comparePrices(data: unknown, opts: CompareOptions) {
   const { offers, hasMore } = extractOffers(data);
-  const termWords = words(opts.term);
+  const { base, size: wanted } = splitSize(opts.term);
+  const termWords = words(base);
   const exclude = (opts.exclude ?? []).map(normalize).filter(Boolean);
   const match = opts.match ?? "all";
 
@@ -275,7 +290,6 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
     const name = normalize(o.item);
     if (match === "all" && !termWords.every((w) => name.includes(w))) return false;
     if (exclude.some((x) => name.includes(x))) return false;
-    if (opts.onlyAvailable && o.available === false) return false;
     return true;
   });
 
@@ -288,12 +302,29 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
         : sortBy === "price_per_piece"
           ? o.pricePerPiece ?? Infinity
         : o.price;
-  for (const o of kept) if (looksLikeOtherProduct(o.item, opts.term)) o.otherProduct = true;
-  kept.sort((a, b) => Number(!!a.otherProduct) - Number(!!b.otherProduct) || key(a) - key(b) || a.price - b.price);
+  for (const o of kept) {
+    if (looksLikeOtherProduct(o.item, base)) o.otherProduct = true;
+    if (wanted) {
+      const got = parseSize(o.item);
+      o.sizeMatch = !!got && Math.abs(got.amount - wanted.amount) <= wanted.amount * 0.03;
+    }
+  }
+  kept.sort(
+    (a, b) =>
+      Number(!!a.otherProduct) - Number(!!b.otherProduct) ||
+      Number(!!b.sizeMatch) - Number(!!a.sizeMatch) || // the size asked for comes first
+      key(a) - key(b) ||
+      a.price - b.price
+  );
 
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? 15)), 100);
   const realProducts = kept.filter((o) => !o.otherProduct).length;
   const notes: string[] = [];
+  if (wanted && realProducts > 0 && !kept.some((o) => o.sizeMatch && !o.otherProduct)) {
+    notes.push(
+      `No offer in exactly ${wanted.label} was found; other sizes are listed. Tell the user, and compare pricePerKgOrL (sortBy price_per_unit).`
+    );
+  }
   if (realProducts === 0) {
     notes.push(
       opts.searchedTerms && opts.searchedTerms.length > 1
@@ -303,7 +334,8 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
   }
   return {
     term: opts.term,
-    searchedTerms: opts.searchedTerms ?? [opts.term],
+    ...(wanted ? { wantedSize: wanted.label } : {}),
+    searchedTerms: opts.searchedTerms ?? [base],
     currency: "BRL (reais)",
     sortedBy: sortBy,
     totalFound: offers.length,
@@ -315,7 +347,7 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
       ...notes,
       "otherProduct=true marks items where the term is only an ingredient/flavour (e.g. 'Morango com leite condensado'); they are listed last. Still judge by name, or pass exclude.",
       "Package sizes differ: compare pricePerKgOrL (sortBy price_per_unit) for groceries, and pricePerPiece (sortBy price_per_piece: per comprimido, cápsula…) for pharmacy packs.",
-      "available=false is iFood's own flag; confirm with ifood_item_detail before adding to a cart.",
+      "Search results don't say reliably whether an item is in stock (iFood's search flags even available items as unavailable): check with ifood_item_detail before adding to a cart.",
     ],
   };
 }

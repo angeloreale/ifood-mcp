@@ -1,0 +1,18 @@
+# Keeps the iFood-only Chrome open (see scripts/ifood-chrome.sh).
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   sed "s#@REPO@#$PWD#" scripts/systemd/ifood-chrome.service > ~/.config/systemd/user/ifood-chrome.service
+#   systemctl --user daemon-reload && systemctl --user enable --now ifood-chrome
+[Unit]
+Description=Chrome só do iFood MCP (perfil separado, sempre aberto)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=@REPO@/scripts/ifood-chrome.sh
+# Closed by accident? It comes back. To really close it: systemctl --user stop ifood-chrome
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=graphical-session.target

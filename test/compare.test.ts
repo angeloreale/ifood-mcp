@@ -161,6 +161,52 @@ test("brands: searches term + each brand, merges and dedupes", async () => {
   assert.equal(out.searchedTerms.length, 4);
 });
 
+test("brands: a rate limit (429) stops the remaining brand searches", async () => {
+  const { AxiosError } = await import("axios");
+  const seen: string[] = [];
+  (ifoodHttp as unknown as { request: (c: unknown) => Promise<unknown> }).request = async (c) => {
+    const term = (c as { params: Record<string, string> }).params.term;
+    seen.push(term);
+    if (term === "creme de leite nestle") {
+      throw new AxiosError("Too Many Requests", "ERR_BAD_REQUEST", undefined, undefined, { status: 429, data: {} } as never);
+    }
+    return { status: 200, data: { sections: [store("m-a", "Mercado A", 0, [item("j1", "Creme de Leite Italac 200g", 399)])] } };
+  };
+  const provider = { async getValidToken() { return { token: "t", accountId: "acc" }; } };
+  const def = toolDefinitions.find((d) => d.name === "ifood_compare_prices")!;
+  const r = await executeTool(def, { term: "creme de leite", latitude: 1, longitude: 1, brands: ["nestle", "italac", "piracanjuba"] }, provider);
+  assert.equal(r.isError, undefined);
+  assert.deepEqual(seen, ["creme de leite", "creme de leite nestle"]);
+});
+
+test("size in the term: names written '500 ml' / '500G' still match, the size asked for comes first", () => {
+  const data = {
+    sections: [
+      store("m-a", "Mercado A", 0, [
+        item("k1", "Creme de Leite Nestlé 200g", 399),
+        item("k2", "Creme de Leite Fresco Président 500 ml", 2490),
+        item("k3", "CREME DE LEITE ITALAC 500G", 1890),
+        item("k4", "Torta com Creme de Leite 500g", 990),
+      ]),
+    ],
+  };
+  const out = comparePrices(data, { term: "creme de leite 500ml" });
+  assert.equal(out.wantedSize, "500ml");
+  assert.deepEqual(out.searchedTerms, ["creme de leite"]);
+  assert.deepEqual(out.offers.map((o) => o.itemId), ["k3", "k2", "k1", "k4"]);
+  assert.equal(out.offers[0].sizeMatch, true);
+  assert.equal(out.offers[2].sizeMatch, false);
+  assert.ok(!out.notes[0].startsWith("No offer"));
+
+  const none = comparePrices({ sections: [store("m-a", "Mercado A", 0, [item("k1", "Creme de Leite Nestlé 200g", 399)])] }, { term: "creme de leite 500ml" });
+  assert.equal(none.offers.length, 1);
+  assert.match(none.notes[0], /exactly 500ml/);
+});
+
+test("searchTermsFor drops the size from what is sent to iFood", () => {
+  assert.deepEqual(searchTermsFor("creme de leite 500ml", ["nestle"]), ["creme de leite", "creme de leite nestle"]);
+});
+
 test("brand list is capped", () => {
   assert.equal(searchTermsFor("x", ["a", "b", "c", "d", "e", "f", "g"]).length, 6);
   assert.deepEqual(searchTermsFor("x", undefined), ["x"]);

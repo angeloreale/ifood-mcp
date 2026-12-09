@@ -25,10 +25,12 @@ import {
   WSLOJA_URL,
   ToolInputError,
   ifoodHttp,
+  ifoodPacer,
   redactSecretString,
   redactSecrets,
   safePathSegment,
 } from "./security/net.js";
+import { bucketFor } from "./security/pacer.js";
 import { EncryptedJsonFile } from "./security/secure-file.js";
 import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError } from "./checkout/guard.js";
@@ -389,7 +391,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_search",
     description:
-      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). To find the cheapest product, prefer ifood_compare_prices.",
+      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). To find the cheapest product, prefer ifood_compare_prices. The 'available' flag on items in search results is unreliable (often false for items in stock): check with ifood_item_detail.",
     inputSchema: {
       type: "object",
       properties: {
@@ -411,7 +413,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_compare_prices",
     description:
-      "Find the cheapest offers of a product across all stores/markets near a location (e.g. 'leite condensado'). If the generic search doesn't find the product itself, call again with brands (e.g. ['nestle','italac']). Returns a compact list sorted by price (reais) with store, delivery fee, price with delivery, delivery time, price per kg/L and price per comprimido/cápsula (pharmacy). Names must contain every word of the term; read the names anyway, since items that merely contain the term (e.g. 'Morango com leite condensado') can still appear. Pass exclude to drop them.",
+      "Find the cheapest offers of a product across all stores/markets near a location (e.g. 'leite condensado'). If the generic search doesn't find the product itself, call again with brands (e.g. ['nestle','italac']). Returns a compact list sorted by price (reais) with store, delivery fee, price with delivery, delivery time, price per kg/L and price per comprimido/cápsula (pharmacy). A size in the term (e.g. 'creme de leite 500ml') is matched separately: the search runs without it, items of that size come first (sizeMatch=true) and other sizes are still listed. Names must contain every other word of the term; read the names anyway, since items that merely contain the term (e.g. 'Morango com leite condensado') can still appear. Pass exclude to drop them.",
     inputSchema: {
       type: "object",
       properties: {
@@ -433,7 +435,6 @@ export const toolDefinitions: McpToolDefinition[] = [
         },
         exclude: { type: "array", items: { type: "string" }, description: "Drop items whose name contains any of these words, e.g. ['morango','suspiro']" },
         match: { type: "string", enum: ["all", "any"], description: "all (default): name must contain every word of term; any: no name filter" },
-        onlyAvailable: { type: "boolean", description: "Hide items iFood flags as unavailable (default false)" },
         limit: { type: "number", description: "Max offers to return (default 15, max 100)" },
         size: { type: "number", description: "How many search results to ask iFood for (default 40, max 100)" },
       },
@@ -452,7 +453,6 @@ export const toolDefinitions: McpToolDefinition[] = [
         sortBy: args.sortBy as "price" | "price_with_delivery" | "price_per_unit" | "price_per_piece" | undefined,
         exclude: Array.isArray(args.exclude) ? args.exclude.map(String) : undefined,
         match: args.match === "any" ? "any" : "all",
-        onlyAvailable: args.onlyAvailable === true,
         limit: typeof args.limit === "number" ? args.limit : undefined,
       }),
   },
@@ -1136,8 +1136,11 @@ export async function executeTool(
               headers: { ...headers, referer: `https://www.ifood.com.br/busca?q=${encodeURIComponent(t)}` },
             });
             pages.push(r.data);
-          } catch {
-            // one brand failing shouldn't sink the whole comparison
+          } catch (e) {
+            // One brand failing shouldn't sink the whole comparison, but after a
+            // rate limit (or a full queue) more searches would only make it worse.
+            const ax = e as AxiosError;
+            if (ax.response?.status === 429 || ax.code === "ERR_RATE_LIMITED") break;
           }
         }
         data = pages;
@@ -1153,6 +1156,10 @@ export async function executeTool(
     }
 
     const out = def.transform ? def.transform(data, args) : data;
+    if (def.name === "ifood_compare_prices" && out && typeof out === "object") {
+      const o = out as { searchedTerms?: unknown[]; totalFound?: number; matched?: number };
+      console.error(`[ifood-mcp] compare_prices: ${o.searchedTerms?.length ?? 1} search(es), iFood returned ${o.totalFound} items, ${o.matched} matched the name`);
+    }
     return textResult(JSON.stringify(redactSecrets(out), null, 2));
   } catch (err) {
     const axErr = err as AxiosError<{
@@ -1173,9 +1180,12 @@ export async function executeTool(
     if (approvalId) {
       ctx?.guard?.markResult(approvalId, false, `HTTP ${status ?? "network"}: ${msg}`);
     }
-    const checkoutHint = approvalId
-      ? " The order MAY still have been placed — check ifood_active_orders before requesting a new approval."
-      : "";
+    const notSent = axErr.code === "ERR_RATE_LIMITED"; // our queue refused it before sending
+    const checkoutHint = !approvalId
+      ? ""
+      : notSent
+        ? " The order was NOT sent to iFood."
+        : " The order MAY still have been placed — check ifood_active_orders before requesting a new approval.";
 
     if (status === 401) {
       return textResult(
@@ -1192,7 +1202,12 @@ export async function executeTool(
       status === 403 && IFOOD_TRANSPORT === "browser"
         ? " The iFood website is probably showing a captcha (\"confirm you are human\" / \"press and hold\") in the iFood tab of the user's Chrome on the server PC. Ask the user to solve it there, then retry once. Retrying before that will not help."
         : "";
-    return textResult(`API Error (${status ?? "unknown"}): ${msg}${captchaHint}${checkoutHint}`, true);
+    const left = Math.ceil(ifoodPacer.cooldownLeftMs(bucketFor(String(config.url ?? ""))) / 1000);
+    const rateHint =
+      status === 429
+        ? ` iFood is rate-limiting this server ("too many requests"). Wait${left ? ` about ${left}s` : " a little"} before the next call, then search one term at a time, never in parallel, and reuse results you already have instead of searching again.`
+        : "";
+    return textResult(`API Error (${status ?? "unknown"}): ${msg}${captchaHint}${rateHint}${checkoutHint}`, true);
   }
 }
 

@@ -28,12 +28,22 @@ const RELOG_MS = 30 * 60_000;
 /** After a failed renewal the background loop waits this long (a tool call still retries at once). */
 const LOOP_BACKOFF_MS = 5 * 60_000;
 const failedAt = new Map<string, number>();
+/**
+ * Browser mode: how often a tool call re-reads the login in Chrome even while the
+ * saved token is still valid. Calls must carry the same login (token, device and
+ * session ids) as the page they are sent from; after a re-login in Chrome, or a
+ * switch to another Chrome profile, the old token makes iFood answer with empty
+ * results and rate limits.
+ */
+const BROWSER_SYNC_MS = 60_000;
+const lastSync = new Map<string, number>();
 
 let cookieSource: () => IfoodCookieSource | undefined = () =>
   IFOOD_TRANSPORT === "browser" ? browserTransportFromEnv() : undefined;
 
 /** Tests only: where browser-mode sessions are read from (undefined = direct mode). */
 export function setCookieSourceForTests(src: (() => IfoodCookieSource | undefined) | undefined): void {
+  lastSync.clear();
   cookieSource = src ?? (() => (IFOOD_TRANSPORT === "browser" ? browserTransportFromEnv() : undefined));
 }
 
@@ -81,6 +91,13 @@ export class SessionTokenProvider implements TokenProvider {
       // The user may have logged out while we were reading.
       if (!this.store.has(this.userSub)) return null;
       const s = r.session;
+      if (s.accessToken === pair.accessToken && s.deviceId === pair.deviceId && s.sessionId === pair.sessionId) {
+        noteSuccess(this.userSub, "from Chrome");
+        return s.accessToken; // already in step with Chrome
+      }
+      if (s.deviceId !== pair.deviceId && pair.deviceId) {
+        console.error(`[ifood-mcp] account ${this.userSub.slice(0, 8)}: Chrome is logged in as another device now; following it`);
+      }
       this.store.set(this.userSub, {
         accessToken: s.accessToken,
         refreshToken: s.refreshToken || pair.refreshToken,
@@ -122,6 +139,15 @@ export class SessionTokenProvider implements TokenProvider {
         accountId: "",
         error: "No iFood session found. Re-authenticate via the OAuth login page.",
       };
+    }
+
+    // Browser mode: keep in step with the login in Chrome (at most once a minute).
+    if (cookieSource() && Date.now() - (lastSync.get(this.userSub) ?? 0) >= BROWSER_SYNC_MS) {
+      lastSync.set(this.userSub, Date.now());
+      const synced = await this.refreshAccessToken();
+      const now = this.store.get(this.userSub);
+      if (synced && now) return { token: synced, accountId: now.accountId, deviceId: now.deviceId, sessionId: now.sessionId };
+      // Couldn't read Chrome: a still-valid saved token is used below; the reason is kept.
     }
 
     if (!isExpired(pair.accessToken)) {
