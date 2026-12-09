@@ -391,7 +391,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_search",
     description:
-      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). To find the cheapest product, prefer ifood_compare_prices.",
+      "Search near a delivery location. tab 'merchants' (default) lists stores/restaurants; tab 'items' lists products across all stores (the site's 'Itens' tab — groceries, drinks, dishes). To find the cheapest product, prefer ifood_compare_prices. The 'available' flag on items in search results is unreliable (often false for items in stock): check with ifood_item_detail.",
     inputSchema: {
       type: "object",
       properties: {
@@ -435,7 +435,6 @@ export const toolDefinitions: McpToolDefinition[] = [
         },
         exclude: { type: "array", items: { type: "string" }, description: "Drop items whose name contains any of these words, e.g. ['morango','suspiro']" },
         match: { type: "string", enum: ["all", "any"], description: "all (default): name must contain every word of term; any: no name filter" },
-        onlyAvailable: { type: "boolean", description: "Hide items iFood flags as unavailable (default false)" },
         limit: { type: "number", description: "Max offers to return (default 15, max 100)" },
         size: { type: "number", description: "How many search results to ask iFood for (default 40, max 100)" },
       },
@@ -454,7 +453,6 @@ export const toolDefinitions: McpToolDefinition[] = [
         sortBy: args.sortBy as "price" | "price_with_delivery" | "price_per_unit" | "price_per_piece" | undefined,
         exclude: Array.isArray(args.exclude) ? args.exclude.map(String) : undefined,
         match: args.match === "any" ? "any" : "all",
-        onlyAvailable: args.onlyAvailable === true,
         limit: typeof args.limit === "number" ? args.limit : undefined,
       }),
   },

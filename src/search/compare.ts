@@ -6,7 +6,7 @@
  *   sections[].cards[] (cardType MERCHANT_LIST_WITH_ITEMS_CAROUSEL).data.contents[] = merchant {
  *     id, name, distance (km), userRating, available,
  *     deliveryInfo { fee (centavos), timeMinMinutes, timeMaxMinutes, type },
- *     items[] { id, name, available, action "groceries-details?itemUuid=…&merchantUuid=…",
+ *     items[] { id, name, available (unreliable: false even for items in stock), action "groceries-details?itemUuid=…&merchantUuid=…",
  *               pricing { type: "REGULAR", unitPrice (centavos) } }
  *   }
  * The walker below is generic so other card types (CATALOG_ITEM_LIST…) also work.
@@ -27,7 +27,6 @@ export interface PriceOffer {
   deliveryTime?: string;
   distanceKm?: number;
   rating?: number;
-  available?: boolean;
   /** The term is only an ingredient/flavour here ("Morango com leite condensado"). Sorted last. */
   otherProduct?: boolean;
   /** Package size parsed from the item name, e.g. "395g". */
@@ -73,7 +72,6 @@ export interface CompareOptions {
   /** Drop items whose name contains any of these words. */
   exclude?: string[];
   sortBy?: "price" | "price_with_delivery" | "price_per_unit" | "price_per_piece";
-  onlyAvailable?: boolean;
   limit?: number;
 }
 
@@ -257,7 +255,6 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
           deliveryTime: typeof tMin === "number" && typeof tMax === "number" ? `${tMin}-${tMax} min` : undefined,
           distanceKm: typeof m?.distance === "number" ? round2(m.distance) : undefined,
           rating: typeof m?.userRating === "number" ? Math.round(m.userRating * 10) / 10 : undefined,
-          available: typeof node.available === "boolean" ? node.available : undefined,
           size: size?.label,
           pricePerKgOrL: size ? round2(price / size.amount) : undefined,
           perUnit: size?.unit,
@@ -293,7 +290,6 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
     const name = normalize(o.item);
     if (match === "all" && !termWords.every((w) => name.includes(w))) return false;
     if (exclude.some((x) => name.includes(x))) return false;
-    if (opts.onlyAvailable && o.available === false) return false;
     return true;
   });
 
@@ -351,7 +347,7 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
       ...notes,
       "otherProduct=true marks items where the term is only an ingredient/flavour (e.g. 'Morango com leite condensado'); they are listed last. Still judge by name, or pass exclude.",
       "Package sizes differ: compare pricePerKgOrL (sortBy price_per_unit) for groceries, and pricePerPiece (sortBy price_per_piece: per comprimido, cápsula…) for pharmacy packs.",
-      "available=false is iFood's own flag; confirm with ifood_item_detail before adding to a cart.",
+      "Search results don't say reliably whether an item is in stock (iFood's search flags even available items as unavailable): check with ifood_item_detail before adding to a cart.",
     ],
   };
 }
