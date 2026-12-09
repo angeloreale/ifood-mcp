@@ -16,7 +16,7 @@ const { setSharedBrowserTransport } = await import("../src/security/browser-tran
 const { sessionFromCookies, readBrowserSession } = await import("../src/security/browser-session.ts");
 const { createLoginRouter } = await import("../src/http/login-router.ts");
 const { iFoodOAuthProvider } = await import("../src/http/provider.ts");
-const { SessionTokenProvider, setCookieSourceForTests } = await import("../src/http/session-provider.ts");
+const { SessionTokenProvider, setCookieSourceForTests, startTokenRefreshLoop } = await import("../src/http/session-provider.ts");
 const { UserTokenStore } = await import("../src/http/store.ts");
 
 /* ------------------------------- fakes ------------------------------- */
@@ -152,6 +152,18 @@ test("browser mode: Chrome unreachable but saved token valid → keeps working",
   const t = await new SessionTokenProvider(OWNER, store).getValidToken();
   assert.equal(t.token, tok);
   assert.equal(t.error, undefined);
+  setCookieSourceForTests(undefined);
+});
+
+test("browser mode: the background loop never touches Chrome (no captcha while the bot is idle)", async () => {
+  const store = new UserTokenStore();
+  store.set(OWNER, { accessToken: jwt(OWNER, -60), refreshToken: "r", accountId: OWNER, deviceId: "d0", sessionId: "s0" });
+  const chrome = fakeChrome([jar(OWNER)]);
+  setCookieSourceForTests(() => chrome);
+  const stop = startTokenRefreshLoop(store, 5);
+  await new Promise((r) => setTimeout(r, 40));
+  stop();
+  assert.equal(chrome.calls.length, 0);
   setCookieSourceForTests(undefined);
 });
 

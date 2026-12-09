@@ -55,7 +55,7 @@ import { createApprovalRouter } from "./checkout/approval-router.js";
 import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
 import { persistenceFromEnv } from "./http/persist.js";
 import { IFOOD_TRANSPORT } from "./security/net.js";
-import { browserTransportFromEnv, closeSharedBrowser } from "./security/browser-transport.js";
+import { closeSharedBrowser } from "./security/browser-transport.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -228,11 +228,10 @@ app.listen(PORT, HOST, () => {
     );
   }
   if (IFOOD_TRANSPORT === "browser") {
-    // Open Chrome now so the first tool call doesn't pay the ~10s Cloudflare check.
-    browserTransportFromEnv()
-      .ready()
-      .then(() => console.log("  Chrome ready on www.ifood.com.br"))
-      .catch((e) => console.error(`  Chrome not ready yet: ${(e as Error).message}`));
+    // Chrome is only touched when a tool call (or the login page) needs it: connecting
+    // at startup would pop up "Allow remote debugging?" and iFood's bot check while
+    // nobody is using the bot.
+    console.log("  Chrome:         connects on the first iFood call (nothing happens in it until then)");
   }
 });
 
