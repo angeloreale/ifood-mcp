@@ -97,14 +97,17 @@ IFOOD_BROWSER_MODE=attach
 IFOOD_BROWSER_ATTACH_DIR=/home/<você>/.ifood-mcp/chrome-ifood
 ```
 
-3. Na janela que abriu (perfil novo, em www.ifood.com.br), **entre na sua conta do iFood** e escolha o endereço de entrega. Só isso fica nesse perfil.
-4. Inicie o servidor. Ele se liga a esse Chrome por uma porta local escolhida pelo Chrome (só 127.0.0.1, anotada em `DevToolsActivePort` no perfil) e abre uma aba própria do iFood. Não aparece o aviso "Permitir?".
-5. Deixe a janela aberta (pode minimizar). Para fechar de verdade: `systemctl --user stop ifood-chrome`.
+3. Na janela que abriu (perfil novo, em www.ifood.com.br), passe a verificação do Cloudflare, **entre na sua conta do iFood** e escolha o endereço de entrega. Só isso fica nesse perfil.
+4. **Nessa mesma janela**, abra `chrome://inspect/#remote-debugging` e ligue a depuração remota. O Chrome guarda essa opção só neste perfil e anota a porta (local, 127.0.0.1) em `DevToolsActivePort`, dentro da pasta do perfil. Deixe a opção **desligada** no seu Chrome do dia a dia.
+5. Inicie o servidor. Na primeira conexão, a janela do iFood pergunta **"Permitir depuração remota?"**: clique em Permitir. A pergunta volta a cada reinício do servidor.
+6. Deixe a janela aberta (pode minimizar). Para fechar de verdade: `systemctl --user stop ifood-chrome`.
 
-Sem systemd, rode `scripts/ifood-chrome.sh` (ou crie um atalho para ele). O perfil e a porta mudam com `IFOOD_CHROME_PROFILE` e `IFOOD_CHROME_PORT`.
+> **Não abra esse Chrome com `--remote-debugging-port`.** Com essa opção, o Cloudflare do iFood fica em loop eterno no "Um momento…", mesmo sem o servidor conectado. Ligue a depuração pelo `chrome://inspect`, como no passo 4.
+
+Sem systemd, rode `scripts/ifood-chrome.sh` (ou crie um atalho para ele). O perfil muda com `IFOOD_CHROME_PROFILE`.
 
 Como funciona e quais são os limites:
-- Nada é disfarçado. É um Chrome normal, só com perfil próprio e porta de depuração local. Os pedidos são `fetch` feitos pela própria página do iFood, que já passou pela verificação.
+- Nada é disfarçado. É um Chrome normal, só com perfil próprio e a depuração remota oficial do Chrome ligada nele. Os pedidos são `fetch` feitos pela própria página do iFood, que já passou pela verificação.
 - **Captcha antes de buscar:** ao abrir ou recarregar a aba, o servidor espera o script anti-bot do iFood terminar e o cookie dele (`_px3`) ficar válido antes da primeira chamada. Se a aba mostrar uma verificação ("Pressione e segure" / "Confirme que é humano"), ele traz a aba para frente e espera até 90 s (`IFOOD_BROWSER_CHALLENGE_TIMEOUT_SEC`) você resolver, **sem fazer nenhuma chamada**. Se você não resolver a tempo, o bot recebe uma mensagem pedindo para você resolver na aba. A aba parada por muito tempo é recarregada antes da próxima chamada, para renovar o cookie.
 - **Espaçamento:** uma chamada por vez, com pelo menos 2 s entre buscas (veja "Espaçamento das chamadas ao iFood" mais abaixo).
 - **Login sem copiar nada:** na página de login aparece o botão **"Entrar com o meu Chrome"**. Ele lê o login do iFood (cookies `aAccessToken`, `aRefreshToken`, `aAccountId`…) na aba do servidor, confere com o iFood, confere `ALLOWED_IFOOD_ACCOUNT_IDS` e salva criptografado. Os tokens vão do Chrome para o servidor no mesmo PC e não aparecem em nenhum lugar.
@@ -112,7 +115,7 @@ Como funciona e quais são os limites:
 - O botão só existe com o servidor em localhost (`PUBLIC_URL` e `HOST`) e só responde a pedidos feitos neste PC, direto, sem proxy no meio e pela própria página de login.
 - O servidor só se liga à aba que ele abriu e a abas do iFood. Ao desligar, ele fecha a aba dele e se desconecta, sem fechar o Chrome.
 - Você aceita o risco: automatizar a sua conta pode ir contra os termos de uso do iFood.
-- **Alternativa não recomendada:** sem `IFOOD_BROWSER_ATTACH_DIR`, o servidor se liga ao seu Chrome do dia a dia (`~/.config/google-chrome`), pela opção `chrome://inspect/#remote-debugging`, e o Chrome pergunta "Permitir?" a cada reinício. Funciona, mas expõe o navegador pessoal enquanto a opção estiver ligada.
+- **Alternativa não recomendada:** sem `IFOOD_BROWSER_ATTACH_DIR`, o servidor se liga ao seu Chrome do dia a dia (`~/.config/google-chrome`), pela opção `chrome://inspect/#remote-debugging`, do mesmo jeito. Funciona, mas expõe o navegador pessoal enquanto a opção estiver ligada.
 - Também existe `IFOOD_BROWSER_MODE=launch`, em que o próprio servidor abre o Chrome pelo Puppeteer. Nos nossos testes, a Cloudflare fica em loop de verificação nesse modo. Use o `ifood-chrome.sh`.
 - Com este modo, o login por código também chega ao iFood, mas ele pode responder **428** (pede um captcha que só o site faz). Use **"Entrar com o meu Chrome"**. Colar tokens (`ENABLE_TOKEN_PASTE=1`) continua existindo como último recurso.
 
