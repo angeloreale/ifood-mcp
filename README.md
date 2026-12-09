@@ -98,7 +98,7 @@ IFOOD_BROWSER_ATTACH_DIR=/home/<você>/.ifood-mcp/chrome-ifood
 ```
 
 3. Na janela que abriu (perfil novo, em www.ifood.com.br), **entre na sua conta do iFood** e escolha o endereço de entrega. Só isso fica nesse perfil.
-4. Inicie o servidor. Ele se liga a esse Chrome pela porta local 9223 (só 127.0.0.1) e abre uma aba própria do iFood. Não aparece o aviso "Permitir?".
+4. Inicie o servidor. Ele se liga a esse Chrome por uma porta local escolhida pelo Chrome (só 127.0.0.1, anotada em `DevToolsActivePort` no perfil) e abre uma aba própria do iFood. Não aparece o aviso "Permitir?".
 5. Deixe a janela aberta (pode minimizar). Para fechar de verdade: `systemctl --user stop ifood-chrome`.
 
 Sem systemd, rode `scripts/ifood-chrome.sh` (ou crie um atalho para ele). O perfil e a porta mudam com `IFOOD_CHROME_PROFILE` e `IFOOD_CHROME_PORT`.

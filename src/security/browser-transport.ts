@@ -18,9 +18,11 @@
  *  - "launch" (default): opens its own Chrome with its own profile.
  *  - "attach": connects to the user's own, already-open Chrome, through Chrome's
  *    official opt-in (chrome://inspect/#remote-debugging). Chrome asks the user
- *    "Allow remote debugging?" on every connection. The server works in one tab of
- *    its own, only attaches to that tab (never the user's other tabs), and on
- *    shutdown closes that tab and disconnects without closing the browser.
+ *    "Allow remote debugging?" on every connection. Recommended instead: the
+ *    iFood-only Chrome profile from scripts/ifood-chrome.sh (always open, own
+ *    profile). Either way the server works in one tab of its own, only attaches
+ *    to that tab (never the user's other tabs), and on shutdown closes that tab
+ *    and disconnects without closing the browser.
  */
 
 import { mkdirSync, readFileSync } from "fs";
@@ -200,8 +202,10 @@ export class BrowserTransport {
         puppeteer.connect({
           browserWSEndpoint: endpoint,
           defaultViewport: null,
-          // Only ever attach to blank tabs (the one we open) and iFood tabs: never the user's other tabs.
-          targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank" || t.url().startsWith(HOME_ORIGIN),
+          // Only ever attach to the blank tab we open ourselves: never the user's other tabs,
+          // not even other iFood tabs. The window's own iFood tab stays free of automation,
+          // which is where a human passes Cloudflare's check and logs in.
+          targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank",
         }),
         new Promise<never>((_, rej) =>
           setTimeout(() => rej(new Error("ninguém clicou em Permitir a tempo")), this.opts.challengeTimeoutMs ?? 180_000)

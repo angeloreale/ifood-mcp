@@ -10,7 +10,9 @@
 set -euo pipefail
 
 PROFILE="${IFOOD_CHROME_PROFILE:-$HOME/.ifood-mcp/chrome-ifood}"
-PORT="${IFOOD_CHROME_PORT:-9223}"
+# 0 = Chrome picks a free local port and writes it to $PROFILE/DevToolsActivePort,
+# which is where the server looks (IFOOD_BROWSER_ATTACH_DIR).
+PORT="${IFOOD_CHROME_PORT:-0}"
 CHROME="${IFOOD_BROWSER_PATH:-/usr/bin/google-chrome}"
 
 mkdir -p "$PROFILE"
