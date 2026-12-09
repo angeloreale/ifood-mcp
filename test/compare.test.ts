@@ -161,6 +161,24 @@ test("brands: searches term + each brand, merges and dedupes", async () => {
   assert.equal(out.searchedTerms.length, 4);
 });
 
+test("brands: a rate limit (429) stops the remaining brand searches", async () => {
+  const { AxiosError } = await import("axios");
+  const seen: string[] = [];
+  (ifoodHttp as unknown as { request: (c: unknown) => Promise<unknown> }).request = async (c) => {
+    const term = (c as { params: Record<string, string> }).params.term;
+    seen.push(term);
+    if (term === "creme de leite nestle") {
+      throw new AxiosError("Too Many Requests", "ERR_BAD_REQUEST", undefined, undefined, { status: 429, data: {} } as never);
+    }
+    return { status: 200, data: { sections: [store("m-a", "Mercado A", 0, [item("j1", "Creme de Leite Italac 200g", 399)])] } };
+  };
+  const provider = { async getValidToken() { return { token: "t", accountId: "acc" }; } };
+  const def = toolDefinitions.find((d) => d.name === "ifood_compare_prices")!;
+  const r = await executeTool(def, { term: "creme de leite", latitude: 1, longitude: 1, brands: ["nestle", "italac", "piracanjuba"] }, provider);
+  assert.equal(r.isError, undefined);
+  assert.deepEqual(seen, ["creme de leite", "creme de leite nestle"]);
+});
+
 test("brand list is capped", () => {
   assert.equal(searchTermsFor("x", ["a", "b", "c", "d", "e", "f", "g"]).length, 6);
   assert.deepEqual(searchTermsFor("x", undefined), ["x"]);

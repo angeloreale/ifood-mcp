@@ -25,10 +25,12 @@ import {
   WSLOJA_URL,
   ToolInputError,
   ifoodHttp,
+  ifoodPacer,
   redactSecretString,
   redactSecrets,
   safePathSegment,
 } from "./security/net.js";
+import { bucketFor } from "./security/pacer.js";
 import { EncryptedJsonFile } from "./security/secure-file.js";
 import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError } from "./checkout/guard.js";
@@ -1136,8 +1138,11 @@ export async function executeTool(
               headers: { ...headers, referer: `https://www.ifood.com.br/busca?q=${encodeURIComponent(t)}` },
             });
             pages.push(r.data);
-          } catch {
-            // one brand failing shouldn't sink the whole comparison
+          } catch (e) {
+            // One brand failing shouldn't sink the whole comparison, but after a
+            // rate limit (or a full queue) more searches would only make it worse.
+            const ax = e as AxiosError;
+            if (ax.response?.status === 429 || ax.code === "ERR_RATE_LIMITED") break;
           }
         }
         data = pages;
@@ -1173,9 +1178,12 @@ export async function executeTool(
     if (approvalId) {
       ctx?.guard?.markResult(approvalId, false, `HTTP ${status ?? "network"}: ${msg}`);
     }
-    const checkoutHint = approvalId
-      ? " The order MAY still have been placed — check ifood_active_orders before requesting a new approval."
-      : "";
+    const notSent = axErr.code === "ERR_RATE_LIMITED"; // our queue refused it before sending
+    const checkoutHint = !approvalId
+      ? ""
+      : notSent
+        ? " The order was NOT sent to iFood."
+        : " The order MAY still have been placed — check ifood_active_orders before requesting a new approval.";
 
     if (status === 401) {
       return textResult(
@@ -1192,7 +1200,12 @@ export async function executeTool(
       status === 403 && IFOOD_TRANSPORT === "browser"
         ? " The iFood website is probably showing a captcha (\"confirm you are human\" / \"press and hold\") in the iFood tab of the user's Chrome on the server PC. Ask the user to solve it there, then retry once. Retrying before that will not help."
         : "";
-    return textResult(`API Error (${status ?? "unknown"}): ${msg}${captchaHint}${checkoutHint}`, true);
+    const left = Math.ceil(ifoodPacer.cooldownLeftMs(bucketFor(String(config.url ?? ""))) / 1000);
+    const rateHint =
+      status === 429
+        ? ` iFood is rate-limiting this server ("too many requests"). Wait${left ? ` about ${left}s` : " a little"} before the next call, then search one term at a time, never in parallel, and reuse results you already have instead of searching again.`
+        : "";
+    return textResult(`API Error (${status ?? "unknown"}): ${msg}${captchaHint}${rateHint}${checkoutHint}`, true);
   }
 }
 

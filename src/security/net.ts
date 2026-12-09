@@ -13,6 +13,7 @@ import "dotenv/config";
 import axios, { AxiosError, AxiosHeaders, type AxiosAdapter, type AxiosResponse } from "axios";
 
 import { BrowserTransportError, browserSafeHeaders, browserTransportFromEnv } from "./browser-transport.js";
+import { PacerBusyError, RequestPacer, bucketFor, isRetryable, parseRetryAfter } from "./pacer.js";
 
 const ALLOWED_IFOOD_HOSTS = new Set([
   "www.ifood.com.br",
@@ -114,13 +115,75 @@ export const browserAdapter: AxiosAdapter = async (config) => {
   );
 };
 
+/* ------------------------------ request pacing ----------------------------- */
+
+function envMs(name: string, fallback: number): number {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Shared queue for every request to iFood. iFood answers 429 ("too many requests")
+ * when an assistant fires searches in a burst, and then blocks searches for a while.
+ */
+export const ifoodPacer = new RequestPacer({
+  searchGapMs: envMs("IFOOD_SEARCH_GAP_MS", 2_000),
+  defaultGapMs: envMs("IFOOD_REQUEST_GAP_MS", 300),
+  cooldownMs: envMs("IFOOD_RATE_LIMIT_COOLDOWN_MS", 20_000),
+  maxWaitMs: envMs("IFOOD_QUEUE_MAX_WAIT_MS", 30_000),
+});
+
+/**
+ * Wraps an adapter with the pacer: one request at a time, spaced out. On a 429 the
+ * bucket cools down, and a read-only request is retried once after the cooldown.
+ * Requests that change something (cart, payment, checkout) are never retried.
+ */
+export function pacedAdapter(inner: AxiosAdapter, pacer: RequestPacer = ifoodPacer): AxiosAdapter {
+  return async (config) => {
+    const url = axios.getUri(config);
+    const bucket = bucketFor(url);
+    const send = async () => {
+      try {
+        return await pacer.run(bucket, () => inner(config));
+      } catch (e) {
+        if (e instanceof PacerBusyError) throw new AxiosError(e.message, "ERR_RATE_LIMITED", config);
+        throw e;
+      }
+    };
+    const on429 = (e: unknown): number | undefined => {
+      const res = (e as AxiosError).response;
+      if (res?.status !== 429) return undefined;
+      const retryAfter = parseRetryAfter(AxiosHeaders.from(res.headers as never).get("retry-after"));
+      const ms = pacer.rateLimited(bucket, retryAfter);
+      console.error(`[ifood-mcp] iFood rate limit (429) on ${bucket} requests; pausing them for ${Math.round(ms / 1000)}s`);
+      return ms;
+    };
+
+    try {
+      return await send();
+    } catch (e) {
+      const ms = on429(e);
+      if (ms === undefined || !isRetryable(config.method, url) || ms > pacer.opts.maxWaitMs) throw e;
+      try {
+        return await send();
+      } catch (e2) {
+        if ((e2 as AxiosError).code === "ERR_RATE_LIMITED") throw e; // queue too long now: report the 429
+        on429(e2);
+        throw e2;
+      }
+    }
+  };
+}
+
 /** Axios instance for every request to iFood. */
 export const ifoodHttp = axios.create({
   timeout: 20_000,
   maxRedirects: 0,
   maxContentLength: MAX_RESPONSE_BYTES,
   maxBodyLength: 1024 * 1024,
-  ...(IFOOD_TRANSPORT === "browser" ? { adapter: browserAdapter } : {}),
+  adapter: pacedAdapter(
+    IFOOD_TRANSPORT === "browser" ? browserAdapter : axios.getAdapter(axios.defaults.adapter)
+  ),
 });
 
 /* ------------------------------ input checks ------------------------------ */
