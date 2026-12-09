@@ -179,6 +179,34 @@ test("brands: a rate limit (429) stops the remaining brand searches", async () =
   assert.deepEqual(seen, ["creme de leite", "creme de leite nestle"]);
 });
 
+test("size in the term: names written '500 ml' / '500G' still match, the size asked for comes first", () => {
+  const data = {
+    sections: [
+      store("m-a", "Mercado A", 0, [
+        item("k1", "Creme de Leite Nestlé 200g", 399),
+        item("k2", "Creme de Leite Fresco Président 500 ml", 2490),
+        item("k3", "CREME DE LEITE ITALAC 500G", 1890),
+        item("k4", "Torta com Creme de Leite 500g", 990),
+      ]),
+    ],
+  };
+  const out = comparePrices(data, { term: "creme de leite 500ml" });
+  assert.equal(out.wantedSize, "500ml");
+  assert.deepEqual(out.searchedTerms, ["creme de leite"]);
+  assert.deepEqual(out.offers.map((o) => o.itemId), ["k3", "k2", "k1", "k4"]);
+  assert.equal(out.offers[0].sizeMatch, true);
+  assert.equal(out.offers[2].sizeMatch, false);
+  assert.ok(!out.notes[0].startsWith("No offer"));
+
+  const none = comparePrices({ sections: [store("m-a", "Mercado A", 0, [item("k1", "Creme de Leite Nestlé 200g", 399)])] }, { term: "creme de leite 500ml" });
+  assert.equal(none.offers.length, 1);
+  assert.match(none.notes[0], /exactly 500ml/);
+});
+
+test("searchTermsFor drops the size from what is sent to iFood", () => {
+  assert.deepEqual(searchTermsFor("creme de leite 500ml", ["nestle"]), ["creme de leite", "creme de leite nestle"]);
+});
+
 test("brand list is capped", () => {
   assert.equal(searchTermsFor("x", ["a", "b", "c", "d", "e", "f", "g"]).length, 6);
   assert.deepEqual(searchTermsFor("x", undefined), ["x"]);

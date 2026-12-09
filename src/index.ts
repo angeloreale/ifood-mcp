@@ -413,7 +413,7 @@ export const toolDefinitions: McpToolDefinition[] = [
   {
     name: "ifood_compare_prices",
     description:
-      "Find the cheapest offers of a product across all stores/markets near a location (e.g. 'leite condensado'). If the generic search doesn't find the product itself, call again with brands (e.g. ['nestle','italac']). Returns a compact list sorted by price (reais) with store, delivery fee, price with delivery, delivery time, price per kg/L and price per comprimido/cápsula (pharmacy). Names must contain every word of the term; read the names anyway, since items that merely contain the term (e.g. 'Morango com leite condensado') can still appear. Pass exclude to drop them.",
+      "Find the cheapest offers of a product across all stores/markets near a location (e.g. 'leite condensado'). If the generic search doesn't find the product itself, call again with brands (e.g. ['nestle','italac']). Returns a compact list sorted by price (reais) with store, delivery fee, price with delivery, delivery time, price per kg/L and price per comprimido/cápsula (pharmacy). A size in the term (e.g. 'creme de leite 500ml') is matched separately: the search runs without it, items of that size come first (sizeMatch=true) and other sizes are still listed. Names must contain every other word of the term; read the names anyway, since items that merely contain the term (e.g. 'Morango com leite condensado') can still appear. Pass exclude to drop them.",
     inputSchema: {
       type: "object",
       properties: {

@@ -41,13 +41,17 @@ export interface PriceOffer {
   pieceName?: string;
   /** Price per piece (per comprimido, cápsula…), in reais, 4 decimals. */
   pricePerPiece?: number;
+  /** The term asked for a size (e.g. "500ml") and this item has that amount (g and ml taken as equal). */
+  sizeMatch?: boolean;
 }
 
 export const MAX_BRANDS = 5;
 
 /** The generic term plus one "term brand" search per brand (deduped, capped). */
 export function searchTermsFor(term: string, brands: unknown): string[] {
-  const base = term.trim();
+  // Search without the size ("creme de leite", not "creme de leite 500ml"): the size
+  // is matched on our side, and iFood's search finds fewer items with it.
+  const base = splitSize(term).base;
   const list = Array.isArray(brands) ? brands : [];
   const out = [base];
   for (const b of list) {
@@ -119,12 +123,25 @@ function readPricing(item: Obj): { price?: number; original?: number; type?: str
   };
 }
 
+const SIZE_SRC = String.raw`(?:(\d+)\s*(?:x|un\w*\s+de)\s*)?(\d+(?:[.,]\d+)?)\s*(kg|kilos?|g|gr|gramas?|ml|l|lt|litros?)\b`;
+
+/**
+ * "creme de leite 500ml" → base "creme de leite", size 500 ml. The size is matched
+ * separately, since names write it in many ways ("500 ml", "500ML", "500g").
+ */
+export function splitSize(term: string): { base: string; size?: ReturnType<typeof parseSize> } {
+  const size = parseSize(term);
+  if (!size) return { base: term.trim() };
+  const base = term.replace(new RegExp(SIZE_SRC, "i"), " ").replace(/\s+/g, " ").trim();
+  return base ? { base, size } : { base: term.trim() };
+}
+
 /** "Leite Condensado Moça Lata 395g" → 395 g; "Kit 3 x 395g" → 1185 g; "1,5L" → 1.5 L. */
 export function parseSize(
   name: string
 ): { label: string; amount: number; unit: "kg" | "L"; multiplied: boolean } | undefined {
   const n = normalize(name);
-  const m = n.match(/(?:(\d+)\s*(?:x|un\w*\s+de)\s*)?(\d+(?:[.,]\d+)?)\s*(kg|kilos?|g|gr|gramas?|ml|l|lt|litros?)\b/);
+  const m = n.match(new RegExp(SIZE_SRC));
   if (!m) return undefined;
   const mult = m[1] ? Number(m[1]) : 1;
   const qty = Number(m[2].replace(",", "."));
@@ -267,7 +284,8 @@ export function extractOffers(data: unknown): { offers: PriceOffer[]; hasMore: b
 
 export function comparePrices(data: unknown, opts: CompareOptions) {
   const { offers, hasMore } = extractOffers(data);
-  const termWords = words(opts.term);
+  const { base, size: wanted } = splitSize(opts.term);
+  const termWords = words(base);
   const exclude = (opts.exclude ?? []).map(normalize).filter(Boolean);
   const match = opts.match ?? "all";
 
@@ -288,12 +306,29 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
         : sortBy === "price_per_piece"
           ? o.pricePerPiece ?? Infinity
         : o.price;
-  for (const o of kept) if (looksLikeOtherProduct(o.item, opts.term)) o.otherProduct = true;
-  kept.sort((a, b) => Number(!!a.otherProduct) - Number(!!b.otherProduct) || key(a) - key(b) || a.price - b.price);
+  for (const o of kept) {
+    if (looksLikeOtherProduct(o.item, base)) o.otherProduct = true;
+    if (wanted) {
+      const got = parseSize(o.item);
+      o.sizeMatch = !!got && Math.abs(got.amount - wanted.amount) <= wanted.amount * 0.03;
+    }
+  }
+  kept.sort(
+    (a, b) =>
+      Number(!!a.otherProduct) - Number(!!b.otherProduct) ||
+      Number(!!b.sizeMatch) - Number(!!a.sizeMatch) || // the size asked for comes first
+      key(a) - key(b) ||
+      a.price - b.price
+  );
 
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? 15)), 100);
   const realProducts = kept.filter((o) => !o.otherProduct).length;
   const notes: string[] = [];
+  if (wanted && realProducts > 0 && !kept.some((o) => o.sizeMatch && !o.otherProduct)) {
+    notes.push(
+      `No offer in exactly ${wanted.label} was found; other sizes are listed. Tell the user, and compare pricePerKgOrL (sortBy price_per_unit).`
+    );
+  }
   if (realProducts === 0) {
     notes.push(
       opts.searchedTerms && opts.searchedTerms.length > 1
@@ -303,7 +338,8 @@ export function comparePrices(data: unknown, opts: CompareOptions) {
   }
   return {
     term: opts.term,
-    searchedTerms: opts.searchedTerms ?? [opts.term],
+    ...(wanted ? { wantedSize: wanted.label } : {}),
+    searchedTerms: opts.searchedTerms ?? [base],
     currency: "BRL (reais)",
     sortedBy: sortBy,
     totalFound: offers.length,

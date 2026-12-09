@@ -75,6 +75,12 @@ test("challenge detection and header filtering", () => {
   assert.equal(looksLikeChallenge(403, { "content-type": "text/html; charset=UTF-8" }, "<title>Um momento…</title>"), true);
   assert.equal(looksLikeChallenge(200, { "cf-mitigated": "challenge" }, ""), true);
   assert.equal(looksLikeChallenge(403, { "content-type": "application/json" }, '{"error":"forbidden"}'), false);
+  // PerimeterX (iFood's "Pressione e segure" captcha)
+  const px = '{"appId":"PXFAKE123","jsClientSrc":"/fake/init.js","firstPartyEnabled":true,"vid":"x","uuid":"y","hostUrl":"/fake/xhr","blockScript":"/fake/captcha.js"}';
+  assert.equal(looksLikeChallenge(403, { "content-type": "application/json" }, px), true);
+  assert.equal(looksLikeChallenge(403, { "content-type": "text/html" }, '<div id="px-captcha"></div><p>Pressione e segure</p>'), true);
+  assert.equal(looksLikeChallenge(200, { "content-type": "application/json" }, px), false, "only error statuses");
+  assert.equal(looksLikeChallenge(429, { "content-type": "application/json" }, '{"message":"Too Many Requests"}'), false);
   assert.deepEqual(browserSafeHeaders({ Origin: "x", "Sec-Fetch-Mode": "cors", Accept: "a", "X-Foo": 1, skip: undefined }), {
     accept: "a",
     "x-foo": "1",

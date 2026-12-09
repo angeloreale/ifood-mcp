@@ -71,12 +71,30 @@ const DROP_HEADERS = new Set([
   "connection",
 ]);
 
-const CHALLENGE_RE = /Just a moment|Um momento|challenge-platform|cf-chl|Verifique se você é humano|Verify you are human/i;
+/**
+ * Bot checks a human must clear in the iFood tab: Cloudflare ("Just a moment…")
+ * and PerimeterX/HUMAN, iFood's captcha ("Pressione e segure" / "Press & Hold").
+ */
+const CHALLENGE_RE =
+  /Just a moment|Um momento|challenge-platform|cf-chl|Verifique se você é humano|Verify you are human|px-captcha|Pressione e segure|Press (?:&|and) Hold|Access to this page has been denied|Acesso a esta página foi negado|Confirme que você é humano/i;
 
+/** A response that is a bot check instead of an answer (retrying won't help until a human clears it). */
 export function looksLikeChallenge(status: number, headers: Record<string, string>, body: string): boolean {
   if (headers["cf-mitigated"] === "challenge") return true;
-  return (status === 403 || status === 503) && /text\/html/i.test(headers["content-type"] ?? "") && CHALLENGE_RE.test(body);
+  if (status !== 403 && status !== 503) return false;
+  if (/text\/html/i.test(headers["content-type"] ?? "") && CHALLENGE_RE.test(body)) return true;
+  // PerimeterX answers blocked API calls with JSON that points at its captcha script.
+  return /"blockScript"\s*:|"appId"\s*:\s*"PX|px-captcha/.test(body.slice(0, 4000));
 }
+
+/** Runs in the page: is a bot check showing? */
+function pageShowsChallenge(src: string): boolean {
+  if (document.querySelector('#px-captcha, [id^="px-captcha"], iframe[src*="captcha"], iframe[src*="challenges.cloudflare"]')) return true;
+  return new RegExp(src, "i").test(document.title + " " + (document.body?.innerText ?? "").slice(0, 1500));
+}
+
+/** PerimeterX's session cookie; iFood's API blocks calls made without a fresh one. */
+const PX_COOKIE = "_px3";
 
 export function browserSafeHeaders(headers: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -94,8 +112,10 @@ export interface BrowserTransportOptions {
   userDataDir: string;
   /** attach mode: the user's Chrome data dir, where Chrome writes DevToolsActivePort. */
   attachDir?: string;
-  /** How long to wait for Cloudflare's check to clear on its own. */
+  /** How long to wait for a bot check to clear (on its own, or by the human). */
   challengeTimeoutMs?: number;
+  /** Max wait for the iFood page's anti-bot script to settle before the first call (ms). */
+  settleTimeoutMs?: number;
   headless?: boolean;
 }
 
@@ -103,6 +123,8 @@ export class BrowserTransport {
   private browser?: Browser;
   private page?: Page;
   private starting?: Promise<Page>;
+  /** Until when the tab's anti-bot cookie is known to be good (no need to check before each call). */
+  private freshUntil = 0;
 
   constructor(private readonly opts: BrowserTransportOptions) {}
 
@@ -204,36 +226,108 @@ export class BrowserTransport {
     return page;
   }
 
+  /** Loads the iFood home page, lets its anti-bot script settle, and waits out any bot check. */
   private async goHome(page: Page): Promise<void> {
+    this.freshUntil = 0;
     await page.goto(HOME_URL, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+    await this.settle(page);
     await this.waitUntilClear(page);
   }
 
-  private async waitUntilClear(page: Page): Promise<void> {
-    const deadline = Date.now() + (this.opts.challengeTimeoutMs ?? 180_000);
+  /**
+   * A freshly opened (or reloaded) iFood page needs a few seconds before its API
+   * calls are accepted: PerimeterX's script must run and renew its cookie. Calling
+   * the API before that gets a 403 and a captcha, so wait for the cookie first.
+   */
+  private async settle(page: Page): Promise<void> {
+    const deadline = Date.now() + (this.opts.settleTimeoutMs ?? 12_000);
+    // The site keeps polling, so "idle" may never come: give it a few seconds at most.
+    await page.waitForNetworkIdle({ idleTime: 800, timeout: 4000 }).catch(() => {});
     while (Date.now() < deadline) {
-      const challenged = await page
-        .evaluate((src: string) => new RegExp(src, "i").test(document.title + " " + (document.body?.innerText ?? "").slice(0, 600)), CHALLENGE_RE.source)
-        .catch(() => true);
-      if (!challenged && page.url().startsWith(HOME_ORIGIN)) return;
+      if (await page.evaluate(pageShowsChallenge, CHALLENGE_RE.source).catch(() => false)) return; // a human is needed
+      const left = await this.pxCookieLeftMs(page);
+      if (left === undefined || left > 60_000) break; // no PerimeterX here, or its cookie is fresh
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    const left = await this.pxCookieLeftMs(page);
+    // Re-check a few minutes before the cookie runs out (or in 5 min if there is none).
+    this.freshUntil = Date.now() + (left && left > 60_000 ? left - 60_000 : 5 * 60_000);
+  }
+
+  /**
+   * The tab has sat idle: if PerimeterX's cookie is about to run out, reload the page
+   * (its script renews the cookie) instead of sending a call that would be blocked.
+   */
+  private async ensureFresh(page: Page): Promise<void> {
+    const left = await this.pxCookieLeftMs(page);
+    if (left !== undefined && left <= 60_000) {
+      console.error("[browser] iFood anti-bot cookie expired: reloading the iFood tab before the call");
+      await this.goHome(page);
+      return;
+    }
+    await this.waitUntilClear(page);
+    this.freshUntil = Date.now() + (left !== undefined ? left - 60_000 : 5 * 60_000);
+  }
+
+  /** ms until the tab's PerimeterX cookie expires; undefined if the site sets none; 0 if missing/expired. */
+  private async pxCookieLeftMs(page: Page): Promise<number | undefined> {
+    const cdp = await page.createCDPSession().catch(() => undefined);
+    if (!cdp) return undefined;
+    try {
+      const { cookies } = (await cdp.send("Network.getCookies", { urls: [HOME_URL] })) as {
+        cookies: { name: string; expires: number }[];
+      };
+      const px = cookies.find((c) => c.name === PX_COOKIE);
+      if (!px) return cookies.some((c) => c.name.startsWith("_px")) ? 0 : undefined;
+      return px.expires > 0 ? Math.max(0, px.expires * 1000 - Date.now()) : 24 * 3600_000;
+    } catch {
+      return undefined;
+    } finally {
+      await cdp.detach().catch(() => {});
+    }
+  }
+
+  private async waitUntilClear(page: Page): Promise<void> {
+    const deadline = Date.now() + (this.opts.challengeTimeoutMs ?? 90_000);
+    let shown = false;
+    while (Date.now() < deadline) {
+      const challenged = await page.evaluate(pageShowsChallenge, CHALLENGE_RE.source).catch(() => true);
+      if (!challenged && page.url().startsWith(HOME_ORIGIN)) {
+        if (shown) {
+          console.error("[browser] bot check cleared in the iFood tab");
+          await this.settle(page);
+        }
+        return;
+      }
+      if (!shown && challenged) {
+        shown = true;
+        console.error("[browser] iFood is showing a bot check (captcha) in its tab: waiting for the human");
+        await page.bringToFront().catch(() => {});
+      }
       await new Promise((r) => setTimeout(r, 1000));
     }
     throw new BrowserTransportError(
-      "O iFood está pedindo a verificação \"Confirme que é humano\" (Cloudflare). Marque a caixa na janela do Chrome do iFood MCP, no PC, e peça de novo.",
+      "O iFood está mostrando uma verificação (\"Pressione e segure\" / \"Confirme que é humano\") na aba do iFood, no Chrome do PC. Nenhuma busca foi feita. Resolva a verificação na aba e peça de novo.",
       "CHALLENGE"
     );
   }
 
   async fetch(req: BrowserFetchRequest): Promise<BrowserFetchResponse> {
-    let res = await this.fetchOnce(await this.ready(), req);
+    let page = await this.ready();
+    // Before calling the API, make sure the tab's anti-bot cookie is still good.
+    if (Date.now() >= this.freshUntil) await this.ensureFresh(page);
+    let res = await this.fetchOnce(page, req);
     if (looksLikeChallenge(res.status, res.headers, res.body)) {
-      // Clearance expired: let the page re-run the check, then retry once.
-      const page = await this.ready();
+      // Blocked by the bot check: reload the tab so it shows the check (a human may
+      // have to solve it there), wait until it's clear, then retry once.
+      console.error(`[browser] bot check answered ${res.status} for ${req.method} ${new URL(req.url).pathname}; reloading the iFood tab`);
+      page = await this.ready();
       await this.goHome(page);
       res = await this.fetchOnce(page, req);
       if (looksLikeChallenge(res.status, res.headers, res.body)) {
+        this.freshUntil = 0;
         throw new BrowserTransportError(
-          "O iFood está pedindo verificação de segurança (Cloudflare). Abra a janela do Chrome do iFood MCP e resolva.",
+          "O iFood está pedindo verificação de segurança na aba do iFood, no Chrome do PC. Resolva lá e peça de novo.",
           "CHALLENGE"
         );
       }
@@ -332,7 +426,7 @@ export function browserTransportFromEnv(): BrowserTransport {
       executablePath: process.env.IFOOD_BROWSER_PATH || "/usr/bin/google-chrome",
       userDataDir: process.env.IFOOD_BROWSER_PROFILE || join(homedir(), ".ifood-mcp", "chrome-profile"),
       headless: process.env.IFOOD_BROWSER_HEADLESS === "1",
-      challengeTimeoutMs: (Number(process.env.IFOOD_BROWSER_CHALLENGE_TIMEOUT_SEC) || 180) * 1000,
+      challengeTimeoutMs: (Number(process.env.IFOOD_BROWSER_CHALLENGE_TIMEOUT_SEC) || 90) * 1000,
     });
   }
   return shared;
