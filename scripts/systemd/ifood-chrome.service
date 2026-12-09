@@ -1,18 +1,17 @@
-# Keeps the iFood-only Chrome open (see scripts/ifood-chrome.sh).
+# Opens the iFood-only Chrome (see scripts/ifood-chrome.sh). The server starts it
+# only when the bot needs iFood (IFOOD_BROWSER_START_SERVICE=ifood-chrome); don't enable it.
 # Install:
 #   mkdir -p ~/.config/systemd/user
 #   sed "s#@REPO@#$PWD#" scripts/systemd/ifood-chrome.service > ~/.config/systemd/user/ifood-chrome.service
-#   systemctl --user daemon-reload && systemctl --user enable --now ifood-chrome
+#   systemctl --user daemon-reload
 [Unit]
-Description=Chrome só do iFood MCP (perfil separado, sempre aberto)
+Description=Chrome só do iFood MCP (perfil separado, aberto quando o bot precisa)
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 ExecStart=@REPO@/scripts/ifood-chrome.sh
-# Closed by accident? It comes back. To really close it: systemctl --user stop ifood-chrome
-Restart=always
+# Closing the window leaves it closed; the server opens it again when the bot needs iFood.
+Restart=on-failure
 RestartSec=15
 
-[Install]
-WantedBy=graphical-session.target

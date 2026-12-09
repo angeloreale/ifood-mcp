@@ -7,7 +7,8 @@
  * How it renews depends on the transport:
  *  - direct: exchanges the stored refresh token with iFood;
  *  - browser (the user's Chrome): reads the current login from the iFood website
- *    in Chrome, which renews itself. The server never spends the refresh token
+ *    in Chrome, which renews itself, only when a tool call needs it (never in the
+ *    background, so Chrome is left alone while the bot isn't used). The server never spends the refresh token
  *    there, because that would log the website out (see browser-session.ts).
  */
 
@@ -175,6 +176,10 @@ export class SessionTokenProvider implements TokenProvider {
  */
 export function startTokenRefreshLoop(store: UserTokenStore, intervalMs = 60_000): () => void {
   const timer = setInterval(async () => {
+    // Browser mode: no background renewal. Renewing reads (and may reload) the iFood
+    // tab, which makes iFood's bot check pop up captchas while nobody is using the bot.
+    // The login is read from Chrome on the next tool call instead (getValidToken).
+    if (cookieSource()) return;
     for (const userSub of store.allIds()) {
       const pair = store.get(userSub);
       if (!pair) continue;

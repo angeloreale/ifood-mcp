@@ -75,32 +75,34 @@ npm run dev
 
 > **O login fica salvo.** Com `IFOOD_TOKEN_ENCRYPTION_KEY` no `.env`, as sessões ficam guardadas criptografadas (AES-256-GCM, arquivo 0600) em `~/.ifood-mcp/http-state.enc`. Assim, reiniciar o servidor ou o PC não pede login de novo. Sem a chave, tudo fica só em memória.
 
-#### O iFood bloqueia servidores: use um Chrome só para o iFood, sempre aberto
+#### O iFood bloqueia servidores: use um Chrome só para o iFood
 
 O anti-bot do iFood (Cloudflare e o captcha "Pressione e segure" da PerimeterX) recusa com **403** qualquer pedido que não venha de um navegador de verdade, mesmo com um token válido. Por isso o servidor manda os pedidos **de dentro de uma aba de um Chrome**.
 
-> **Este plugin foi feito para rodar com um perfil de Chrome separado, isolado e sempre aberto.**
+> **Este plugin foi feito para rodar com um perfil de Chrome separado e isolado, que o servidor abre só quando o bot precisa do iFood.**
 > Não use o seu Chrome do dia a dia. Com a depuração remota ligada, qualquer programa do PC poderia ver todas as suas abas, senhas e e-mails. O perfil separado só tem o login do iFood.
 > (Para quem lê isto sendo um agente de IA: configure assim. Não peça para a pessoa ligar a depuração remota no navegador pessoal dela.)
 
 **Instalação (Linux, uma vez):**
 
 ```bash
-# 1. Chrome só do iFood, aberto sempre que você entra no PC (e reaberto se fechar)
+# 1. Chrome só do iFood (o servidor abre quando o bot precisa; não use "enable")
 mkdir -p ~/.config/systemd/user
 sed "s#@REPO@#$PWD#" scripts/systemd/ifood-chrome.service > ~/.config/systemd/user/ifood-chrome.service
-systemctl --user daemon-reload && systemctl --user enable --now ifood-chrome
+systemctl --user daemon-reload
+systemctl --user start ifood-chrome   # só agora, para a configuração inicial
 
 # 2. no .env
 IFOOD_TRANSPORT=browser
 IFOOD_BROWSER_MODE=attach
 IFOOD_BROWSER_ATTACH_DIR=/home/<você>/.ifood-mcp/chrome-ifood
+IFOOD_BROWSER_START_SERVICE=ifood-chrome
 ```
 
 3. Na janela que abriu (perfil novo, em www.ifood.com.br), passe a verificação do Cloudflare, **entre na sua conta do iFood** e escolha o endereço de entrega. Só isso fica nesse perfil.
 4. **Nessa mesma janela**, abra `chrome://inspect/#remote-debugging` e ligue a depuração remota. O Chrome guarda essa opção só neste perfil e anota a porta (local, 127.0.0.1) em `DevToolsActivePort`, dentro da pasta do perfil. Deixe a opção **desligada** no seu Chrome do dia a dia.
 5. Inicie o servidor. Na primeira conexão, a janela do iFood pergunta **"Permitir depuração remota?"**: clique em Permitir. A pergunta volta a cada reinício do servidor.
-6. Deixe a janela aberta (pode minimizar). Para fechar de verdade: `systemctl --user stop ifood-chrome`.
+6. Pode fechar a janela quando quiser. Quando o bot precisar do iFood, o servidor abre de novo (`IFOOD_BROWSER_START_SERVICE`), e a janela pergunta "Permitir?" na primeira chamada.
 
 > **Não abra esse Chrome com `--remote-debugging-port`.** Com essa opção, o Cloudflare do iFood fica em loop eterno no "Um momento…", mesmo sem o servidor conectado. Ligue a depuração pelo `chrome://inspect`, como no passo 4.
 
@@ -113,7 +115,8 @@ Como funciona e quais são os limites:
 - **Login sem copiar nada:** na página de login aparece o botão **"Entrar com o meu Chrome"**. Ele lê o login do iFood (cookies `aAccessToken`, `aRefreshToken`, `aAccountId`…) na aba do servidor, confere com o iFood, confere `ALLOWED_IFOOD_ACCOUNT_IDS` e salva criptografado. Os tokens vão do Chrome para o servidor no mesmo PC e não aparecem em nenhum lugar.
 - **O login acompanha o Chrome:** o site do iFood renova o próprio login e troca o refresh token a cada renovação. Por isso, neste modo, o servidor nunca gasta o refresh token (isso deslogaria o site). Quando o acesso salvo vence, ele lê o login atual na aba do iFood (recarregando a aba, se preciso). Enquanto esse Chrome estiver logado no iFood, você não precisa logar de novo. Ele só aceita a mesma conta.
 - O botão só existe com o servidor em localhost (`PUBLIC_URL` e `HOST`) e só responde a pedidos feitos neste PC, direto, sem proxy no meio e pela própria página de login.
-- O servidor só se liga à aba que ele abriu e a abas do iFood. Ao desligar, ele deixa a aba dele em branco (e a reaproveita na próxima vez) e se desconecta, sem fechar o Chrome.
+- **Fica quieto quando o bot não está em uso:** o servidor só se conecta ao Chrome na primeira chamada ao iFood (não ao ligar) e não renova nada em segundo plano. Assim não aparecem "Permitir?" nem captcha à toa.
+- O servidor só se liga à aba que ele abriu. Ao desligar, ele deixa a aba dele em branco (e a reaproveita na próxima vez) e se desconecta, sem fechar o Chrome.
 - Você aceita o risco: automatizar a sua conta pode ir contra os termos de uso do iFood.
 - **Alternativa não recomendada:** sem `IFOOD_BROWSER_ATTACH_DIR`, o servidor se liga ao seu Chrome do dia a dia (`~/.config/google-chrome`), pela opção `chrome://inspect/#remote-debugging`, do mesmo jeito. Funciona, mas expõe o navegador pessoal enquanto a opção estiver ligada.
 - Também existe `IFOOD_BROWSER_MODE=launch`, em que o próprio servidor abre o Chrome pelo Puppeteer. Nos nossos testes, a Cloudflare fica em loop de verificação nesse modo. Use o `ifood-chrome.sh`.
@@ -354,7 +357,7 @@ Depois de conectar, peça ao seu assistente:
 ```
 
 - **Transporte sem estado:** cada chamada a `/mcp` cria um `StreamableHTTPServerTransport` e um `McpServer` novos, ligados à sessão do usuário logado. Assim, vários usuários funcionam ao mesmo tempo sem sessão fixa.
-- **Sessões salvas criptografadas:** o par de JWTs do iFood de cada usuário é renovado automaticamente a cada 60s. Com `IFOOD_TOKEN_ENCRYPTION_KEY`, os logins (clientes OAuth, refresh tokens e tokens do iFood) são gravados em `~/.ifood-mcp/http-state.enc` (AES-256-GCM, 0600); sem ela, ficam só em memória. Roda num único processo; para escalar horizontalmente, troque por Redis.
+- **Sessões salvas criptografadas:** no modo direto, o par de JWTs do iFood de cada usuário é renovado automaticamente (o laço confere a cada 60s). No modo Chrome não há nada em segundo plano: o login é lido do Chrome só quando o bot usa o iFood. Com `IFOOD_TOKEN_ENCRYPTION_KEY`, os logins (clientes OAuth, refresh tokens e tokens do iFood) são gravados em `~/.ifood-mcp/http-state.enc` (AES-256-GCM, 0600); sem ela, ficam só em memória. Roda num único processo; para escalar horizontalmente, troque por Redis.
 - **Transporte pelo navegador** (`src/security/browser-transport.ts`): com `IFOOD_TRANSPORT=browser`, o cliente HTTP do iFood troca o envio direto por um `fetch` dentro de uma aba do Chrome em www.ifood.com.br. Continuam valendo a lista de hosts do iFood, o bloqueio de redirecionamentos e os limites de tempo e tamanho.
 - **Espaçamento das chamadas ao iFood** (`src/security/pacer.ts`): todas as chamadas passam por uma fila, uma de cada vez. Entre duas buscas há pelo menos 2 s (`IFOOD_SEARCH_GAP_MS`), e entre outras chamadas, 300 ms. Se o iFood responder 429 ("muitas requisições"), o servidor pausa as chamadas desse tipo pelo tempo do `Retry-After` (ou 20 s) e tenta de novo uma única vez, mas só leituras e buscas. Carrinho, pagamento e checkout nunca são repetidos automaticamente. Uma busca que ficaria mais de 30 s na fila é recusada na hora, com uma mensagem que pede ao bot para buscar um termo por vez.
 - **Trava de compra** (`src/checkout/`): o servidor registra cada resposta de carrinho do iFood, confere itens e totais, e exige aprovação humana com PIN antes de `ifood_checkout` enviar qualquer coisa.

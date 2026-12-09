@@ -25,7 +25,9 @@
  *    (reused next time) and disconnects without closing the browser.
  */
 
+import { execFile } from "child_process";
 import { mkdirSync, readFileSync } from "fs";
+import { connect } from "net";
 import { homedir } from "os";
 import { join } from "path";
 
@@ -116,6 +118,8 @@ export interface BrowserTransportOptions {
   attachDir?: string;
   /** How long to wait for a bot check to clear (on its own, or by the human). */
   challengeTimeoutMs?: number;
+  /** attach mode: systemd user service that opens the iFood Chrome, started when it is closed. */
+  startService?: string;
   /** Max wait for the iFood page's anti-bot script to settle before the first call (ms). */
   settleTimeoutMs?: number;
   headless?: boolean;
@@ -183,14 +187,20 @@ export class BrowserTransport {
 
   private async attach(): Promise<Page> {
     const dir = this.opts.attachDir ?? join(homedir(), ".config", "google-chrome");
-    let endpoint: string;
-    try {
-      const [port, path] = readFileSync(join(dir, "DevToolsActivePort"), "utf8").trim().split("\n");
-      if (!/^\d+$/.test(port) || !path?.startsWith("/devtools/browser/")) throw new Error("bad file");
-      endpoint = `ws://127.0.0.1:${port}${path}`;
-    } catch {
+    let endpoint = await reachableEndpoint(dir);
+    // Chrome closed: open it now (only because the bot needs iFood right now).
+    if (!endpoint && this.opts.startService) {
+      console.error(`[browser] iFood Chrome is closed: starting it (${this.opts.startService})`);
+      await startUserService(this.opts.startService);
+      const until = Date.now() + 30_000;
+      while (!endpoint && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 500));
+        endpoint = await reachableEndpoint(dir);
+      }
+    }
+    if (!endpoint) {
       throw new BrowserTransportError(
-        "Seu Chrome não está aceitando conexão do assistente. No Chrome, abra chrome://inspect/#remote-debugging e ative a opção.",
+        "O Chrome do iFood está fechado ou não aceita conexão do assistente. Abra a janela do iFood e, nela, ative chrome://inspect/#remote-debugging.",
         "LAUNCH"
       );
     }
@@ -422,6 +432,41 @@ export class BrowserTransport {
   }
 }
 
+/* ------------------------- finding / starting Chrome ------------------------- */
+
+/** The DevTools endpoint Chrome wrote in `dir`, if something is listening on it right now. */
+async function reachableEndpoint(dir: string): Promise<string | undefined> {
+  let port: string, path: string;
+  try {
+    [port, path] = readFileSync(join(dir, "DevToolsActivePort"), "utf8").trim().split("\n");
+  } catch {
+    return undefined;
+  }
+  if (!/^\d+$/.test(port) || !path?.startsWith("/devtools/browser/")) return undefined;
+  // The file outlives Chrome: check the port is really open.
+  const open = await new Promise<boolean>((resolve) => {
+    const sock = connect({ host: "127.0.0.1", port: Number(port) });
+    const done = (ok: boolean) => {
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(1000, () => done(false));
+    sock.once("connect", () => done(true));
+    sock.once("error", () => done(false));
+  });
+  return open ? `ws://127.0.0.1:${port}${path}` : undefined;
+}
+
+/** `systemctl --user start <name>` (no shell; the name is checked). */
+async function startUserService(name: string): Promise<void> {
+  if (!/^[A-Za-z0-9@._-]+$/.test(name)) throw new BrowserTransportError(`invalid service name: ${name}`, "LAUNCH");
+  await new Promise<void>((resolve, reject) =>
+    execFile("systemctl", ["--user", "start", name], { timeout: 15_000 }, (err) =>
+      err ? reject(new BrowserTransportError(`não consegui abrir o Chrome do iFood (${err.message.slice(0, 120)})`, "LAUNCH")) : resolve()
+    )
+  );
+}
+
 /* ------------------------------ singleton ------------------------------- */
 
 let shared: BrowserTransport | undefined;
@@ -431,6 +476,7 @@ export function browserTransportFromEnv(): BrowserTransport {
     shared = new BrowserTransport({
       mode: process.env.IFOOD_BROWSER_MODE === "attach" ? "attach" : "launch",
       attachDir: process.env.IFOOD_BROWSER_ATTACH_DIR || undefined,
+      startService: process.env.IFOOD_BROWSER_START_SERVICE || undefined,
       executablePath: process.env.IFOOD_BROWSER_PATH || "/usr/bin/google-chrome",
       userDataDir: process.env.IFOOD_BROWSER_PROFILE || join(homedir(), ".ifood-mcp", "chrome-profile"),
       headless: process.env.IFOOD_BROWSER_HEADLESS === "1",
