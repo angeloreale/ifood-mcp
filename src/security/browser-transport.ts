@@ -21,8 +21,8 @@
  *    "Allow remote debugging?" on every connection. Recommended instead: the
  *    iFood-only Chrome profile from scripts/ifood-chrome.sh (always open, own
  *    profile). Either way the server works in one tab of its own, only attaches
- *    to that tab (never the user's other tabs), and on shutdown closes that tab
- *    and disconnects without closing the browser.
+ *    to that tab (never the user's other tabs), and on shutdown blanks that tab
+ *    (reused next time) and disconnects without closing the browser.
  */
 
 import { mkdirSync, readFileSync } from "fs";
@@ -224,7 +224,9 @@ export class BrowserTransport {
       }
     });
     this.browser = browser;
-    const page = await browser.newPage();
+    // Reuse the blank tab a previous run left behind (see close()), else open one.
+    const blank = (await browser.pages()).find((p) => p.url() === "about:blank");
+    const page = blank ?? (await browser.newPage());
     this.page = page;
     await this.goHome(page);
     return page;
@@ -409,8 +411,10 @@ export class BrowserTransport {
     this.browser = undefined;
     this.page = undefined;
     if (this.opts.mode === "attach") {
-      // The user's own browser: close only our tab and let go.
-      await p?.close().catch(() => {});
+      // Someone else's browser: blank our tab and let go. Closing it could close the
+      // whole window when it is the last tab (e.g. the iFood-only Chrome). The next
+      // run reuses this blank tab instead of opening another one.
+      await p?.goto("about:blank", { timeout: 3000 }).catch(() => {});
       await b?.disconnect().catch(() => {});
     } else {
       await b?.close().catch(() => {});
