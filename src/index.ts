@@ -1158,6 +1158,10 @@ export async function executeTool(
     }
 
     const out = def.transform ? def.transform(data, args) : data;
+    if (def.name === "ifood_compare_prices" && out && typeof out === "object") {
+      const o = out as { searchedTerms?: unknown[]; totalFound?: number; matched?: number };
+      console.error(`[ifood-mcp] compare_prices: ${o.searchedTerms?.length ?? 1} search(es), iFood returned ${o.totalFound} items, ${o.matched} matched the name`);
+    }
     return textResult(JSON.stringify(redactSecrets(out), null, 2));
   } catch (err) {
     const axErr = err as AxiosError<{

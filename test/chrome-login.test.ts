@@ -126,6 +126,35 @@ test("renewal follows Chrome: new token stored, refresh token never spent", asyn
   setCookieSourceForTests(undefined);
 });
 
+test("browser mode: a still-valid token is replaced when Chrome logged in again (other device)", async () => {
+  const store = new UserTokenStore();
+  const old = jwt(OWNER, 3600, "old-chrome");
+  store.set(OWNER, { accessToken: old, refreshToken: "r", accountId: OWNER, deviceId: "d-old", sessionId: "s-old" });
+  const chrome = fakeChrome([jar(OWNER, 7200, "new-chrome")]);
+  setCookieSourceForTests(() => chrome);
+  const p = new SessionTokenProvider(OWNER, store);
+  const t = await p.getValidToken();
+  assert.notEqual(t.token, old);
+  assert.equal(t.deviceId, "dev-1234-5678");
+  assert.equal(store.get(OWNER)?.sessionId, "ses-1234-5678");
+  assert.ok(chrome.calls.every((c) => !c.reload), "a valid login needs no reload");
+  // within the next minute, no new read of Chrome
+  await p.getValidToken();
+  assert.equal(chrome.calls.length, 1);
+  setCookieSourceForTests(undefined);
+});
+
+test("browser mode: Chrome unreachable but saved token valid → keeps working", async () => {
+  const store = new UserTokenStore();
+  const tok = jwt(OWNER, 3600);
+  store.set(OWNER, { accessToken: tok, refreshToken: "r", accountId: OWNER, deviceId: "d0", sessionId: "s0" });
+  setCookieSourceForTests(() => fakeChrome([new Error("connect ECONNREFUSED")]));
+  const t = await new SessionTokenProvider(OWNER, store).getValidToken();
+  assert.equal(t.token, tok);
+  assert.equal(t.error, undefined);
+  setCookieSourceForTests(undefined);
+});
+
 test("renewal never switches accounts: Chrome on another account leaves the session alone", async () => {
   const store = new UserTokenStore();
   const old = jwt(OWNER, -60, "old");
