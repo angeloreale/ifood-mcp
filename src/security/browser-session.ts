@@ -13,8 +13,9 @@
  *  - tokens go from Chrome to this process over the local DevTools connection,
  *    and are never logged, shown or sent anywhere but iFood;
  *  - only cookies of https://www.ifood.com.br/ are read, from the server's own tab;
- *  - a session is only accepted for an account in ALLOWED_IFOOD_ACCOUNT_IDS, and a
- *    background sync only ever replaces the tokens of the SAME account;
+ *  - a session is only accepted for an account in ALLOWED_IFOOD_ACCOUNT_IDS (or, in
+ *    stdio mode, the one account the server is configured for), and a sync only
+ *    ever replaces the tokens of the SAME account;
  *  - nothing here is reachable from an MCP tool: the first login is a button on
  *    the local login page, later syncs only renew an existing session.
  */
@@ -85,11 +86,20 @@ export type BrowserSessionResult =
  * about to be), reloads the iFood tab once so the website renews it, and reads again.
  *
  * `expectAccount`: only accept this account (background sync of an existing session).
+ * `isAllowed`: which accounts this server serves at all. Defaults to
+ * ALLOWED_IFOOD_ACCOUNT_IDS (empty = nobody); the caller may only narrow or
+ * replace it with an explicit policy of its own, never skip it.
  */
 export async function readBrowserSession(
   source: IfoodCookieSource,
-  opts: { expectAccount?: string; minValiditySec?: number; now?: () => number } = {}
+  opts: {
+    expectAccount?: string;
+    isAllowed?: (accountId: string) => boolean;
+    minValiditySec?: number;
+    now?: () => number;
+  } = {}
 ): Promise<BrowserSessionResult> {
+  const isAllowed = opts.isAllowed ?? ((id: string) => isAccountAllowed(id));
   const minValidity = opts.minValiditySec ?? 120;
   const now = opts.now ?? (() => Date.now() / 1000);
   let session: IfoodBrowserSession | null = null;
@@ -107,7 +117,7 @@ export async function readBrowserSession(
   if (opts.expectAccount && session.accountId.toLowerCase() !== opts.expectAccount.toLowerCase()) {
     return { ok: false, reason: "other-account", accountId: session.accountId };
   }
-  if (!isAccountAllowed(session.accountId)) return { ok: false, reason: "not-allowed", accountId: session.accountId };
+  if (!isAllowed(session.accountId)) return { ok: false, reason: "not-allowed", accountId: session.accountId };
   if (session.exp - now() <= minValidity) return { ok: false, reason: "expired", accountId: session.accountId };
   return { ok: true, session };
 }
