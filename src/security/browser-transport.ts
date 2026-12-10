@@ -21,17 +21,19 @@
  *    "Allow remote debugging?" on every connection. Recommended instead: the
  *    iFood-only Chrome profile from scripts/ifood-chrome.sh (always open, own
  *    profile). Either way the server works in one tab of its own, only attaches
- *    to that tab (never the user's other tabs), and on shutdown blanks that tab
- *    (reused next time) and disconnects without closing the browser.
+ *    to that tab (never the user's other tabs), remembers it (server-tab, in the
+ *    profile dir) and comes back to that same tab on the next start, still loaded,
+ *    instead of opening another one: a fresh iFood tab is what triggers the
+ *    "Pressione e segure" captcha. On shutdown it disconnects without closing the browser.
  */
 
 import { execFile } from "child_process";
-import { mkdirSync, readFileSync } from "fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { connect } from "net";
 import { homedir } from "os";
 import { join } from "path";
 
-import type { Browser, Page } from "puppeteer-core";
+import type { Browser, ConnectOptions, Page, Target } from "puppeteer-core";
 
 export interface BrowserFetchRequest {
   url: string;
@@ -123,6 +125,20 @@ export interface BrowserTransportOptions {
   /** Max wait for the iFood page's anti-bot script to settle before the first call (ms). */
   settleTimeoutMs?: number;
   headless?: boolean;
+  /** Tests only: a fake Chrome instead of puppeteer.connect. */
+  connect?: (opts: ConnectOptions) => Promise<Browser>;
+}
+
+/** File in the Chrome profile dir that remembers which tab is the server's (attach mode). */
+export const SERVER_TAB_FILE = "server-tab";
+
+/**
+ * CDP target id of a tab. Puppeteer has no public getter for it (it's the id Chrome
+ * keeps for the tab while it stays open), and the target filter only gets a Target.
+ */
+function targetIdOf(t: Target): string | undefined {
+  const id = (t as unknown as { _targetId?: unknown })._targetId;
+  return typeof id === "string" && id ? id : undefined;
 }
 
 export class BrowserTransport {
@@ -186,7 +202,7 @@ export class BrowserTransport {
   }
 
   private async attach(): Promise<Page> {
-    const dir = this.opts.attachDir ?? join(homedir(), ".config", "google-chrome");
+    const dir = this.attachDir();
     let endpoint = await reachableEndpoint(dir);
     // Chrome closed: open it now (only because the bot needs iFood right now).
     if (!endpoint && this.opts.startService) {
@@ -204,18 +220,21 @@ export class BrowserTransport {
         "LAUNCH"
       );
     }
-    const { default: puppeteer } = await import("puppeteer-core");
+    const connectBrowser = this.opts.connect ?? (await import("puppeteer-core")).default.connect;
+    // The tab a previous run used. Read before connecting: the filter below needs it.
+    const mine = this.rememberedTab(dir);
     let browser: Browser;
     try {
       // Chrome holds the connection until the user clicks "Allow" in its dialog.
       browser = await Promise.race([
-        puppeteer.connect({
+        connectBrowser({
           browserWSEndpoint: endpoint,
           defaultViewport: null,
-          // Only ever attach to the blank tab we open ourselves: never the user's other tabs,
-          // not even other iFood tabs. The window's own iFood tab stays free of automation,
-          // which is where a human passes Cloudflare's check and logs in.
-          targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank",
+          // Only ever attach to our own tab (the one remembered from the last run, or a blank
+          // one we open): never the user's other tabs, not even other iFood tabs. The window's
+          // own iFood tab stays free of automation, which is where a human passes Cloudflare's
+          // check and logs in.
+          targetFilter: (t) => t.type() !== "page" || t.url() === "about:blank" || (!!mine && targetIdOf(t) === mine),
         }),
         new Promise<never>((_, rej) =>
           setTimeout(() => rej(new Error("ninguém clicou em Permitir a tempo")), this.opts.challengeTimeoutMs ?? 180_000)
@@ -234,12 +253,54 @@ export class BrowserTransport {
       }
     });
     this.browser = browser;
-    // Reuse the blank tab a previous run left behind (see close()), else open one.
-    const blank = (await browser.pages()).find((p) => p.url() === "about:blank");
-    const page = blank ?? (await browser.newPage());
+    // Our tab from the last run (at whatever URL it is), else a blank tab, else a new one.
+    // Gone (Chrome restarted, tab closed)? Fall through quietly and remember the new one.
+    const pages = await browser.pages();
+    const kept = mine ? pages.find((p) => targetIdOf(p.target()) === mine) : undefined;
+    const page = kept ?? pages.find((p) => p.url() === "about:blank") ?? (await browser.newPage());
     this.page = page;
-    await this.goHome(page);
+    // Saved right away: the process is usually killed (stdio), so close() may never run.
+    this.rememberTab(dir, page);
+    if (kept && page.url().startsWith(HOME_ORIGIN)) {
+      // Still on iFood: don't reload it (a reload is what brings the captcha back). The
+      // first call checks the anti-bot cookie (freshUntil = 0) and reloads only if it ran out.
+      console.error("[browser] back in the server's iFood tab from the last run");
+      this.freshUntil = 0;
+      await this.waitUntilClear(page);
+    } else {
+      await this.goHome(page);
+    }
     return page;
+  }
+
+  /** attach mode: the Chrome profile dir (DevToolsActivePort, and our server-tab file). */
+  private attachDir(): string {
+    return this.opts.attachDir ?? join(homedir(), ".config", "google-chrome");
+  }
+
+  /** The target id saved in `dir` by the last run, if any. */
+  private rememberedTab(dir: string): string | undefined {
+    try {
+      const id = readFileSync(join(dir, SERVER_TAB_FILE), "utf8").trim();
+      return /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Saves our tab's target id (0600). True when it's on disk. */
+  private rememberTab(dir: string, page: Page): boolean {
+    const id = targetIdOf(page.target());
+    if (!id) return false;
+    const file = join(dir, SERVER_TAB_FILE);
+    try {
+      writeFileSync(file, id + "\n", { mode: 0o600 });
+      chmodSync(file, 0o600); // mode only applies when the file is created
+      return true;
+    } catch (e) {
+      console.error(`[browser] could not save the server's tab (${(e as Error).message.slice(0, 120)})`);
+      return false;
+    }
   }
 
   /** Loads the iFood home page, lets its anti-bot script settle, and waits out any bot check. */
@@ -421,10 +482,18 @@ export class BrowserTransport {
     this.browser = undefined;
     this.page = undefined;
     if (this.opts.mode === "attach") {
-      // Someone else's browser: blank our tab and let go. Closing it could close the
-      // whole window when it is the last tab (e.g. the iFood-only Chrome). The next
-      // run reuses this blank tab instead of opening another one.
-      await p?.goto("about:blank", { timeout: 3000 }).catch(() => {});
+      // Someone else's browser: let go of our tab without closing it (closing could close
+      // the whole window when it is the last tab, e.g. the iFood-only Chrome). It stays on
+      // iFood, so the next run picks it up (server-tab) without a reload. If its id can't
+      // be saved, blank it instead: the next run then finds it as the blank tab.
+      const dir = this.attachDir();
+      let saved = false;
+      try {
+        saved = !!p && !p.isClosed() && this.rememberTab(dir, p);
+      } catch {
+        // already gone
+      }
+      if (p && !saved) await p.goto("about:blank", { timeout: 3000 }).catch(() => {});
       await b?.disconnect().catch(() => {});
     } else {
       await b?.close().catch(() => {});
@@ -495,4 +564,38 @@ export function setSharedBrowserTransport(
 
 export async function closeSharedBrowser(): Promise<void> {
   await shared?.close();
+}
+
+/**
+ * stdio mode: the client usually ends the server by closing stdin or with a signal,
+ * not by a clean shutdown. Release the iFood tab then (close() saves which tab is
+ * ours), at most once, and never let a dead browser keep the process alive.
+ */
+export function releaseBrowserOnExit(
+  deps: {
+    proc?: Pick<NodeJS.Process, "once">;
+    stdin?: Pick<NodeJS.ReadStream, "once">;
+    close?: () => Promise<void>;
+    exit?: (code: number) => void;
+  } = {}
+): () => Promise<void> {
+  const proc = deps.proc ?? process;
+  const stdin = deps.stdin ?? process.stdin;
+  const close = deps.close ?? closeSharedBrowser;
+  const exit = deps.exit ?? ((code: number) => process.exit(code));
+  let done: Promise<void> | undefined;
+  const release = () =>
+    (done ??= (async () => {
+      // A hung Chrome must not hold the exit.
+      const timer = setTimeout(() => exit(0), 5000);
+      timer.unref?.();
+      await close().catch(() => {});
+      clearTimeout(timer);
+      exit(0);
+    })());
+  proc.once("SIGTERM", () => void release());
+  proc.once("SIGINT", () => void release());
+  stdin.once("end", () => void release());
+  stdin.once("close", () => void release());
+  return release;
 }

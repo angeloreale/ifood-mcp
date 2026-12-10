@@ -31,6 +31,7 @@ import {
   safePathSegment,
 } from "./security/net.js";
 import { bucketFor } from "./security/pacer.js";
+import { releaseBrowserOnExit } from "./security/browser-transport.js";
 import { EncryptedJsonFile } from "./security/secure-file.js";
 import { isExpired, jwtExp, refreshIfoodTokens } from "./ifood-refresh.js";
 import { CheckoutGuard, GuardError } from "./checkout/guard.js";
@@ -1299,6 +1300,8 @@ export async function main() {
 
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
+  // The client ends stdio servers by closing stdin or killing them: let go of the iFood tab then.
+  releaseBrowserOnExit();
 }
 
 const isEntrypoint = (() => {
