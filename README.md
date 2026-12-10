@@ -173,6 +173,8 @@ cp .env.example .env && chmod 600 .env
 # opcional: npm run pin:set para habilitar compras. A aprovação fica em http://127.0.0.1:3939/checkout/approve/<id>
 ```
 
+> **stdio com o Chrome do iFood (`IFOOD_TRANSPORT=browser`):** o login acompanha o Chrome, como no modo HTTP. O servidor nunca gasta o refresh token (isso deslogaria o site), então deixe `IFOOD_REFRESH_TOKEN` vazio. Quando o acesso vence, e no máximo uma vez por minuto enquanto ele vale, o servidor lê o login atual (token, `aDeviceId`, `aSessionId`) na aba do iFood dele e usa esses valores nos pedidos. Isso só acontece quando o bot usa o iFood, nunca em segundo plano. `IFOOD_ACCOUNT_ID` é obrigatório: só essa conta é aceita (se `ALLOWED_IFOOD_ACCOUNT_IDS` estiver preenchida, ela também vale). `IFOOD_ACCESS_TOKEN`, `IFOOD_DEVICE_ID` e `IFOOD_SESSION_ID` passam a ser opcionais. Se o Chrome estiver fechado ou deslogado, o bot recebe o motivo e o servidor usa o último acesso salvo enquanto ele valer.
+
 ##### Claude Desktop
 
 Edite `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) ou `%APPDATA%\Claude\claude_desktop_config.json` (Windows):

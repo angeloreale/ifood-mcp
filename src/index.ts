@@ -37,6 +37,9 @@ import { CheckoutGuard, GuardError } from "./checkout/guard.js";
 import { approvalSetupFromEnv, describeApproval, startApprovalServer } from "./checkout/approval-server.js";
 import { MAX_BRANDS, comparePrices, searchTermsFor } from "./search/compare.js";
 import { compactPaymentMethods } from "./payment-methods.js";
+import { ALLOWED_ACCOUNT_IDS, isAccountAllowed } from "./http/security.js";
+import { browserTransportFromEnv } from "./security/browser-transport.js";
+import { browserSessionMessage, readBrowserSession, type IfoodCookieSource } from "./security/browser-session.js";
 
 export { MAIN_URL };
 
@@ -113,7 +116,8 @@ function getDefaultHeaders(opts: {
 
 /* ------------------------- stdio token provider -------------------------- */
 
-type StoredPair = { accessToken: string; refreshToken: string };
+/** deviceId/sessionId: only in browser mode (the ids of the Chrome page); older files lack them. */
+type StoredPair = { accessToken: string; refreshToken: string; deviceId?: string; sessionId?: string };
 
 /** Where stdio mode keeps refreshed tokens — encrypted, never plaintext. */
 const TOKEN_FILE = process.env.IFOOD_TOKEN_FILE || join(homedir(), ".ifood-mcp", "tokens.enc");
@@ -121,15 +125,53 @@ const TOKEN_FILE = process.env.IFOOD_TOKEN_FILE || join(homedir(), ".ifood-mcp",
 const LEGACY_TOKEN_FILE = join(homedir(), ".ifood-tokens.json");
 
 /**
+ * Browser mode: how often a tool call re-reads the login in Chrome even while the
+ * saved token is still valid (same as BROWSER_SYNC_MS in http/session-provider.ts).
+ * Calls must carry the same token, device and session ids as the page they are
+ * sent from, or iFood answers with empty results and rate limits.
+ */
+const BROWSER_SYNC_MS = 60_000;
+
+const stdioCookieSource = (): IfoodCookieSource | undefined =>
+  IFOOD_TRANSPORT === "browser" ? browserTransportFromEnv() : undefined;
+let cookieSource: () => IfoodCookieSource | undefined = stdioCookieSource;
+
+/** Tests only: where stdio browser-mode sessions are read from (undefined = direct mode). */
+export function setStdioCookieSourceForTests(src: (() => IfoodCookieSource | undefined) | undefined): void {
+  cookieSource = src ?? stdioCookieSource;
+}
+
+/**
+ * Accounts stdio mode accepts from Chrome: ALLOWED_IFOOD_ACCOUNT_IDS when it is
+ * set (as in HTTP mode), otherwise only IFOOD_ACCOUNT_ID, the account this server
+ * is configured for. Neither set = nobody.
+ */
+function stdioAccountAllowed(accountId: string): boolean {
+  if (ALLOWED_ACCOUNT_IDS.size) return isAccountAllowed(accountId);
+  const own = process.env.IFOOD_ACCOUNT_ID;
+  return !!own && own.toLowerCase() === accountId.toLowerCase();
+}
+
+/**
  * stdio-mode tokens: from env (IFOOD_ACCESS_TOKEN / IFOOD_REFRESH_TOKEN),
  * refreshed automatically. Refreshed pairs are persisted only when
  * IFOOD_TOKEN_ENCRYPTION_KEY is set, and only encrypted (AES-256-GCM, 0600).
+ *
+ * Browser mode (IFOOD_TRANSPORT=browser) never spends the refresh token, which
+ * would log the iFood website out: like HTTP mode, it follows the login the
+ * website renews by itself, read from the server's own iFood tab. Only when a
+ * tool call needs it, never in the background (touching the idle tab brings
+ * up iFood's captchas).
  */
 export class EnvTokenProvider implements TokenProvider {
   private pair?: StoredPair;
   private loaded = false;
   private refreshing?: Promise<void>;
   private readonly file?: EncryptedJsonFile<StoredPair>;
+  /** Browser mode: one Chrome read at a time, when it was last read, and why it last failed. */
+  private syncing?: Promise<void>;
+  private lastSync = 0;
+  private lastFailure?: string;
 
   constructor() {
     const key = process.env.IFOOD_TOKEN_ENCRYPTION_KEY;
@@ -148,9 +190,17 @@ export class EnvTokenProvider implements TokenProvider {
     this.pair = stored && jwtExp(stored.accessToken) > jwtExp(env.accessToken) ? stored : env;
   }
 
-  async getValidToken(): Promise<{ token: string | null; accountId: string; error?: string }> {
+  async getValidToken(): Promise<{
+    token: string | null;
+    accountId: string;
+    deviceId?: string;
+    sessionId?: string;
+    error?: string;
+  }> {
     await this.load();
     const accountId = process.env.IFOOD_ACCOUNT_ID || "";
+    const source = cookieSource();
+    if (source) return this.fromChrome(source, accountId);
     if (this.pair && isExpired(this.pair.accessToken) && this.pair.refreshToken) {
       this.refreshing ??= this.refresh().finally(() => (this.refreshing = undefined));
       await this.refreshing;
@@ -168,6 +218,53 @@ export class EnvTokenProvider implements TokenProvider {
     this.pair = next;
     if (this.file) {
       await this.file.write(next).catch((e) => console.error(`[ifood-mcp] could not save tokens: ${(e as Error).message}`));
+    }
+  }
+
+  private async fromChrome(source: IfoodCookieSource, accountId: string) {
+    // Read Chrome when the saved token is unusable, and at most once a minute otherwise.
+    if (isExpired(this.pair?.accessToken) || Date.now() - this.lastSync >= BROWSER_SYNC_MS) {
+      this.lastSync = Date.now();
+      this.syncing ??= this.syncFromChrome(source, accountId).finally(() => (this.syncing = undefined));
+      await this.syncing;
+    }
+    // Couldn't read Chrome: a still-valid saved token keeps working; the reason is kept.
+    const p = this.pair;
+    if (p?.accessToken && !isExpired(p.accessToken)) {
+      return { token: p.accessToken, accountId, deviceId: p.deviceId, sessionId: p.sessionId };
+    }
+    const why = this.lastFailure ?? "Abra www.ifood.com.br no Chrome do iFood e entre na sua conta.";
+    return {
+      token: null,
+      accountId,
+      error: p?.accessToken
+        ? `O login do iFood expirou e não consegui renová-lo. ${why}`
+        : `Não consegui pegar o login do iFood no Chrome. ${why}`,
+    };
+  }
+
+  private async syncFromChrome(source: IfoodCookieSource, accountId: string) {
+    const r = await readBrowserSession(source, { expectAccount: accountId || undefined, isAllowed: stdioAccountAllowed });
+    if (!r.ok) {
+      const msg = browserSessionMessage(r);
+      if (msg !== this.lastFailure) console.error(`[ifood-mcp] could not read the iFood login from Chrome: ${msg}`);
+      this.lastFailure = msg;
+      return;
+    }
+    if (this.lastFailure) console.error("[ifood-mcp] iFood login read from Chrome again");
+    this.lastFailure = undefined;
+    const s = r.session;
+    const prev = this.pair;
+    if (prev && s.accessToken === prev.accessToken && s.deviceId === prev.deviceId && s.sessionId === prev.sessionId) return;
+    // Chrome's refresh token is deliberately not kept: spending it anywhere would log the website out.
+    this.pair = {
+      accessToken: s.accessToken,
+      refreshToken: prev?.refreshToken ?? "",
+      deviceId: s.deviceId || prev?.deviceId,
+      sessionId: s.sessionId || prev?.sessionId,
+    };
+    if (this.file) {
+      await this.file.write(this.pair).catch((e) => console.error(`[ifood-mcp] could not save tokens: ${(e as Error).message}`));
     }
   }
 }
